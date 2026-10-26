@@ -3377,11 +3377,7 @@ impl Build {
                         "i586" => cmd.push_arg_str("-march=pentium"),
                         // Set codegen level for i686 correctly
                         "i686" => cmd.push_arg_str("-march=i686"),
-                        // Match rustc's CPU. A distribution can build GCC with a
-                        // higher default, e.g. `x86-64-v2` on RHEL 9.
-                        "x86_64" if matches!(self.rustc_target_cpu(), None | Some("x86-64")) => {
-                            cmd.push_cc_str("-march=x86-64")
-                        }
+                        "x86_64" => self.add_x86_64_march(cmd, target, flag_support_key),
                         _ => {}
                     }
                 }
@@ -3622,6 +3618,41 @@ impl Build {
             Ok(Some(flags)) => flags.target_cpu(),
             _ => None,
         }
+    }
+
+    /// Match rustc's CPU on `x86_64` Linux, where a distribution can build GCC
+    /// with a higher default, e.g. `x86-64-v2` on RHEL 9.
+    ///
+    /// rustc's `-Ctarget-cpu` is passed on as `-march` if the compiler takes
+    /// it. rustc and GCC share most x86 CPU names, but not all of them, and an
+    /// older GCC doesn't know the newest CPUs (#268). Otherwise, or without
+    /// `-Ctarget-cpu`, this falls back to `x86-64`, the target's default CPU,
+    /// which never gives the C code instructions that the Rust code can't use.
+    fn add_x86_64_march(
+        &self,
+        cmd: &mut Tool,
+        target: &TargetInfo<'_>,
+        flag_support_key: &mut Option<CompilerFlag>,
+    ) {
+        // `generic` is LLVM's name for the baseline. GCC only has it for `-mtune`.
+        if let Some(cpu) = self
+            .rustc_target_cpu()
+            .filter(|cpu| !matches!(*cpu, "x86-64" | "generic"))
+        {
+            let flag = format!("-march={cpu}");
+            if self
+                .is_flag_supported_inner(OsStr::new(&flag), cmd, target, flag_support_key)
+                .unwrap_or(false)
+            {
+                cmd.push_cc_arg(flag.into());
+                return;
+            }
+            self.cargo_output.print_warning(&format_args!(
+                "The C compiler does not support `{flag}` for rustc's `-Ctarget-cpu={cpu}`, \
+                 using `-march=x86-64`"
+            ));
+        }
+        cmd.push_cc_str("-march=x86-64");
     }
 
     /// Translate cargo's `-Ztrim-paths` remap rules into compiler flags.
