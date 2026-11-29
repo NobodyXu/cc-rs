@@ -1399,33 +1399,9 @@ impl Build {
     /// modifiers ("overriding linking modifiers from command line is not
     /// supported"). The C++ stdlib is therefore emitted only once per build
     /// script process, however many `Build`s compile C++ and however many times.
-    /// A build script that links the same C++ stdlib both statically and
-    /// dynamically, or prints its own `cargo:rustc-link-lib` line for it, still
-    /// fails to build.
-    ///
-    /// The line comes right after the first library that links the C++ stdlib.
-    /// In a package with a library target that is fine: the libraries go into
-    /// the rlib and the unbundled stdlib is linked after it. A package without
-    /// a library target, such as one with only a `build.rs` and binaries, passes
-    /// the lines to the linker of its binaries in order. A linker that reads
-    /// static libraries once, in order, such as GNU ld, then misses the C++
-    /// stdlib symbols of every library compiled after the first one. Such a
-    /// package can set [`cpp_link_stdlib(None)`](Build::cpp_link_stdlib) on all
-    /// its `Build`s and print the line itself after the last compile:
-    ///
-    /// ```no_run
-    /// cc::Build::new()
-    ///     .file("src/a.cpp")
-    ///     .cpp(true)
-    ///     .cpp_link_stdlib(None)
-    ///     .compile("a");
-    /// cc::Build::new()
-    ///     .file("src/b.cpp")
-    ///     .cpp(true)
-    ///     .cpp_link_stdlib(None)
-    ///     .compile("b");
-    /// println!("cargo:rustc-link-lib=static:-bundle=stdc++");
-    /// ```
+    /// A crate that links the same C++ stdlib both statically and dynamically,
+    /// or also links it with its own `cargo:rustc-link-lib` line or `#[link]`
+    /// attribute, still fails to build.
     ///
     /// # Example
     ///
