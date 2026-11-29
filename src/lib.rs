@@ -4025,7 +4025,10 @@ impl Build {
                     && (program.is_absolute() || program.components().count() == 1)
             });
             if let Some(dir) = dir {
-                let current_dir = env::current_dir()?;
+                // Only a relative object that exists needs the current
+                // directory, and reading it can fail, for example once the
+                // directory is deleted.
+                let mut current_dir = None;
                 cmd.current_dir(dir);
                 for obj in objs {
                     match obj.strip_prefix(dir) {
@@ -4036,6 +4039,10 @@ impl Build {
                         // in the folder it runs in and then along `LIB`, where it
                         // finds system libraries such as `Ole32.lib`.
                         Err(_) if obj.is_relative() && obj.exists() => {
+                            let current_dir = match &current_dir {
+                                Some(current_dir) => current_dir,
+                                None => current_dir.insert(env::current_dir()?),
+                            };
                             cmd.arg(current_dir.join(obj))
                         }
                         Err(_) => cmd.arg(obj),
