@@ -506,6 +506,9 @@ fn cuda_with_clang() {
 /// Clang links the CUDA run-time from the CUDA SDK it compiles with, found
 /// through `CUDA_PATH` when the flags don't name one with `--cuda-path`.
 ///
+/// Where the libraries are in the SDK depends on the host: cc looks only on
+/// Linux and MSVC hosts.
+///
 /// This test runs the builds in a subprocess so we can capture and assert on
 /// the emitted cargo metadata.
 #[test]
@@ -513,13 +516,13 @@ fn cuda_with_clang_cudart_search_path() {
     if let Some(case) = env::var_os("__CC_TEST_CUDA_CLANG_CUDART") {
         let mut test = Test::gnu();
         test.shim("clang++");
-        let lib = |root: &str| {
-            let lib = test.td.path().join(root).join("targets/x86_64-linux/lib");
-            std::fs::create_dir_all(&lib).unwrap();
-            lib
-        };
-        println!("lib-from-env={}", lib("env").display());
-        println!("lib-from-flag={}", lib("flag").display());
+        for root in ["env", "flag"] {
+            let root = test.td.path().join(root);
+            for lib in ["targets/x86_64-linux/lib", "lib/x64"] {
+                std::fs::create_dir_all(root.join(lib)).unwrap();
+            }
+            println!("cuda-root={}", root.display());
+        }
         test.env.set("CUDA_PATH", test.td.path().join("env"));
         test.env.set("NVCC", test.td.path().join("clang++"));
         let mut build = test.gcc();
@@ -551,21 +554,42 @@ fn cuda_with_clang_cudart_search_path() {
         );
         assert!(output.status.success(), "subprocess failed: {:?}", output);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let lib = stdout
+        let roots: Vec<_> = stdout
             .lines()
-            .find_map(|line| line.strip_prefix(&format!("lib-from-{case}=")))
+            .filter_map(|line| line.strip_prefix("cuda-root="))
+            .collect();
+        let root = roots
+            .iter()
+            .find(|root| std::path::Path::new(root).ends_with(case))
             .unwrap();
         let lines: Vec<_> = stdout
             .lines()
-            .filter(|line| line.contains("cudart") || line.contains("targets"))
-            .filter(|line| line.starts_with("cargo:rustc-link-"))
+            .filter(|line| {
+                line == &"cargo:rustc-link-lib=cudart_static"
+                    || roots.iter().any(|root| {
+                        line.starts_with(&format!("cargo:rustc-link-search=native={root}"))
+                    })
+            })
+            .map(str::to_owned)
             .collect();
-        let search = format!("cargo:rustc-link-search=native={lib}");
-        assert_eq!(
-            lines,
-            [&*search, "cargo:rustc-link-lib=cudart_static"],
-            "{case}"
-        );
+        let lib = if cfg!(target_os = "linux") {
+            Some(
+                std::path::Path::new(root)
+                    .join("targets")
+                    .join("x86_64-linux")
+                    .join("lib"),
+            )
+        } else if cfg!(target_env = "msvc") {
+            Some(std::path::Path::new(root).join("lib").join("x64"))
+        } else {
+            None
+        };
+        let mut expected: Vec<_> = lib
+            .map(|lib| format!("cargo:rustc-link-search=native={}", lib.display()))
+            .into_iter()
+            .collect();
+        expected.push("cargo:rustc-link-lib=cudart_static".to_owned());
+        assert_eq!(lines, expected, "{case}");
     }
 }
 
