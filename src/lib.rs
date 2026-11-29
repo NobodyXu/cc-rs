@@ -110,7 +110,9 @@
 //! * `NVCC` - the `nvcc` executable used for [CUDA](#cuda-c-support), instead of
 //!   `nvcc` from `PATH`. Its whole value is the path, so unlike `CC` it can't
 //!   include a wrapper or arguments. The C++ compiler (see `CXX`) is still
-//!   passed to it with `-ccbin`, unless [`Build::ccbin`] turns that off.
+//!   passed to it with `-ccbin`, unless [`Build::ccbin`] turns that off. When
+//!   its file name names Clang, such as `clang++` or `clang++-20`, cc compiles
+//!   CUDA with that Clang instead of nvcc, see [Clang](#cuda-with-clang).
 //! * `CROSS_COMPILE` - when cross compiling and `CC` (or `CXX`), `AR` or
 //!   `RANLIB` isn't set, `cc` names that tool for many targets with a prefix,
 //!   such as `arm-linux-gnueabi-gcc`. This variable sets that prefix, for
@@ -368,6 +370,38 @@
 //!     .flag("-gencode").flag("arch=compute_62,code=sm_62")
 //!     // Generate code in parallel
 //!     .flag("-t0")
+//!     .file("bar.cu")
+//!     .compile("bar");
+//! ```
+//!
+//! ## CUDA with Clang
+//!
+//! Clang compiles CUDA itself, host and device code in one compiler, so it
+//! needs no nvcc. It still needs the CUDA SDK for its headers, `libdevice`,
+//! `ptxas` and `fatbinary`, which it finds through `--cuda-path`, `CUDA_PATH`
+//! or the `ptxas` in `PATH`. cc compiles CUDA with Clang when the `NVCC`
+//! environment variable names Clang, as in `NVCC=clang++`, or when
+//! [`Build::compiler`] is a Clang. Then:
+//!
+//! - flags go to Clang as they are, without `-ccbin` or `-Xcompiler`, so
+//!   nvcc's own options such as `-gencode` don't apply. The GPU is picked with
+//!   Clang's `--offload-arch=sm_80` (also spelled `--cuda-gpu-arch=sm_80`).
+//!   Clang's default GPU can be older than the CUDA SDK supports, so pass one.
+//! - every CUDA file is compiled on its own, as by nvcc without
+//!   `-rdc=true`: device code can't refer to device code of another file. cc
+//!   doesn't device link the library.
+//! - `-G` isn't passed in debug builds. Clang optimizes device code unless it
+//!   gets `--cuda-noopt-device-debug`.
+//! - with `-Clinker-plugin-lto` in `RUSTFLAGS`, host code is compiled with
+//!   `-flto=thin` as for C++. The device code is embedded in it and survives
+//!   the link.
+//!
+//! ```rust,no_run
+//! // Run with `NVCC=clang++`, or pick Clang in the build script:
+//! cc::Build::new()
+//!     .cuda(true)
+//!     .compiler("clang++")
+//!     .flag("--offload-arch=sm_80")
 //!     .file("bar.cu")
 //!     .compile("bar");
 //! ```
@@ -1201,6 +1235,9 @@ impl Build {
     /// `nvcc`, the CUDA compiler driver, at <https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/>
     /// for more information.
     ///
+    /// Clang can compile CUDA instead of NVCC, see
+    /// [CUDA with Clang](crate#cuda-with-clang).
+    ///
     /// If enabled, this also implicitly enables C++ support.
     pub fn cuda(&mut self, cuda: bool) -> &mut Build {
         self.cuda = cuda;
@@ -1755,6 +1792,7 @@ impl Build {
     /// - `ml.exe` and `ml64.exe`, for `.asm` files: `ML`
     /// - nvcc, for CUDA: `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` and
     ///   `NVCC_CCBIN`, and on MSVC targets `VSCMD_VER`
+    /// - Clang compiling CUDA: `CUDA_PATH`
     /// - emcc, on Emscripten targets: `EMCC_CFLAGS`, `EMCC_LOCAL_PORTS`,
     ///   `EM_CONFIG`, `EM_CACHE`, `EM_PORTS`, `EM_LLVM_ROOT`,
     ///   `EM_CLANG_ADD_VERSION` and `EM_COMPILER_WRAPPER`
@@ -2144,6 +2182,12 @@ impl Build {
             // compiler complains that it wasn't used.
             compiler.push_cc_str("-Wno-unused-command-line-argument");
         }
+        if self.is_cuda_clang(&compiler) {
+            // The probe has none of the build's flags, so it would compile for
+            // Clang's default GPU, which may be one the CUDA SDK no longer
+            // supports. Its host side answers for the flag.
+            compiler.push_cc_str("--cuda-host-only");
+        }
 
         let mut cmd = compiler.to_command();
         cmd.set_flag_supported_env(&compiler.env);
@@ -2344,42 +2388,27 @@ impl Build {
             None => "none",
         };
         if cudart != "none" {
-            if let Some(nvcc) = self.which(&self.get_compiler().path, None) {
+            let compiler = self.get_compiler();
+            let cuda_clang = self.is_cuda_clang(&compiler);
+            // The root of the CUDA SDK, the directory `bin/nvcc` is in.
+            let root = if cuda_clang {
+                self.clang_cuda_path(&compiler)
+            } else {
+                self.which(&compiler.path, None).map(|mut nvcc| {
+                    nvcc.pop(); // remove 'nvcc'
+                    nvcc.push("..");
+                    nvcc
+                })
+            };
+            // nvcc runs only when found, but Clang finds a CUDA SDK that cc
+            // doesn't, such as the one Debian splits into system directories,
+            // whose libraries need no search path.
+            if root.is_some() || cuda_clang {
                 // Try to figure out the -L search path. If it fails,
                 // it's on user to specify one by passing it through
                 // RUSTFLAGS environment variable.
-                let mut libtst = false;
-                let mut libdir = nvcc;
-                libdir.pop(); // remove 'nvcc'
-                libdir.push("..");
-                if cfg!(target_os = "linux") {
-                    libdir.push("targets");
-                    libdir.push(format!("{}-linux", target.arch));
-                    if !libdir.exists() && target.arch == "aarch64" {
-                        libdir.pop();
-                        libdir.push("sbsa-linux");
-                    }
-                    libdir.push("lib");
-                    libtst = true;
-                } else if cfg!(target_env = "msvc") {
-                    libdir.push("lib");
-                    match target.arch {
-                        "aarch64" => {
-                            libdir.push("arm64");
-                            libtst = true;
-                        }
-                        "x86_64" => {
-                            libdir.push("x64");
-                            libtst = true;
-                        }
-                        "x86" => {
-                            libdir.push("Win32");
-                            libtst = true;
-                        }
-                        _ => libtst = false,
-                    }
-                }
-                if libtst && libdir.is_dir() {
+                if let Some(libdir) = root.and_then(|root| cuda_lib_dir(root, &target, cuda_clang))
+                {
                     self.cargo_output.print_metadata(&format_args!(
                         "cargo:rustc-link-search=native={}",
                         libdir.display()
@@ -2668,7 +2697,7 @@ impl Build {
         if !is_assembler_msvc || !is_arm {
             cmd.arg("-c");
         }
-        if self.cuda && self.cuda_file_count() > 1 {
+        if self.cuda && !self.is_cuda_clang(compiler) && self.cuda_file_count() > 1 {
             cmd.arg("--device-c");
         }
         if is_asm {
@@ -3127,7 +3156,7 @@ impl Build {
         }
 
         if self.get_debug() {
-            if self.cuda {
+            if self.cuda && !self.is_cuda_clang(cmd) {
                 // NVCC debug flag
                 cmd.push_arg_str("-G");
             }
@@ -3515,7 +3544,7 @@ impl Build {
             ToolFamily::Msvc { clang_cl: true } => return,
         };
         if (target.arch, target.os, target.env, target.abi) != tested
-            || cmd.cuda
+            || self.cuda
             || !self.is_cargo_target()
         {
             return;
@@ -3913,13 +3942,21 @@ impl Build {
             }
         }
 
-        if self.cuda && self.cuda_file_count() > 0 {
+        let nvcc = if self.cuda && self.cuda_file_count() > 0 {
+            let compiler = self.try_get_compiler()?;
+            // Clang compiles each CUDA file with its own device code, which
+            // needs no device link.
+            Some(compiler).filter(|compiler| !self.is_cuda_clang(compiler))
+        } else {
+            None
+        };
+        if let Some(nvcc) = nvcc {
             // Link the device-side code and add it to the target library,
             // so that non-CUDA linker can link the final binary.
 
             let out_dir = self.get_out_dir()?;
             let dlink = out_dir.join(lib_name.to_owned() + "_dlink.o");
-            let mut nvcc = self.get_compiler().to_command();
+            let mut nvcc = nvcc.to_command();
             nvcc.arg("--device-link").arg("-o").arg(&dlink).arg(dst);
             run(&mut nvcc, &self.cargo_output)?;
             if libtool {
@@ -4410,29 +4447,48 @@ impl Build {
             }
         };
 
-        let mut tool = if self.cuda {
-            assert!(
-                tool.args.is_empty(),
-                "CUDA compilation currently assumes empty pre-existing args"
-            );
-            let nvcc = match self.getenv_with_target_prefixes("NVCC") {
-                Err(_) => PathBuf::from("nvcc"),
-                Ok(nvcc) => PathBuf::from(nvcc),
-            };
-            // The flags cc picks by family are the host compiler's, which nvcc
-            // passes on with `-Xcompiler`, so nvcc gets the host compiler's
-            // family. Detecting nvcc's own would run it without `-ccbin`.
-            let mut nvcc_tool = Tool::with_family(nvcc, tool.family, self.env.inherited().clone());
-            nvcc_tool.cuda = true;
-            if self.ccbin {
-                nvcc_tool
-                    .args
-                    .push(format!("-ccbin={}", tool.path.display()).into());
+        let nvcc = if self.cuda {
+            match self.getenv_with_target_prefixes("NVCC") {
+                Err(_) => Some(PathBuf::from("nvcc")),
+                Ok(nvcc) => Some(PathBuf::from(nvcc)),
             }
-            self.apply_rustc_wrapper_fallback(&mut nvcc_tool);
-            nvcc_tool
         } else {
-            tool
+            None
+        };
+        let mut tool = match nvcc {
+            Some(nvcc) if names_clang(&nvcc) => {
+                // Clang compiles CUDA by itself, host code included, so it is the
+                // compiler rather than a host compiler passed to nvcc.
+                let mut clang = Tool::new(
+                    nvcc,
+                    &self.env,
+                    &self.build_cache.cached_compiler_family,
+                    &self.cargo_output,
+                    self.get_out_dir().ok(),
+                );
+                self.apply_rustc_wrapper_fallback(&mut clang);
+                clang
+            }
+            Some(nvcc) => {
+                assert!(
+                    tool.args.is_empty(),
+                    "CUDA compilation currently assumes empty pre-existing args"
+                );
+                // The flags cc picks by family are the host compiler's, which nvcc
+                // passes on with `-Xcompiler`, so nvcc gets the host compiler's
+                // family. Detecting nvcc's own would run it without `-ccbin`.
+                let mut nvcc_tool =
+                    Tool::with_family(nvcc, tool.family, self.env.inherited().clone());
+                nvcc_tool.cuda = true;
+                if self.ccbin {
+                    nvcc_tool
+                        .args
+                        .push(format!("-ccbin={}", tool.path.display()).into());
+                }
+                self.apply_rustc_wrapper_fallback(&mut nvcc_tool);
+                nvcc_tool
+            }
+            None => tool,
         };
 
         // New "standalone" C/C++ cross-compiler executables from recent Android NDK
@@ -5415,6 +5471,7 @@ impl Build {
         let clang = clang_cl || matches!(compiler.family, ToolFamily::Clang { .. });
         let zig_cc = compiler.family == ToolFamily::Clang { zig_cc: true };
         let msvc_target = target.env == "msvc";
+        let cuda_clang = self.is_cuda_clang(compiler);
         let apple_target = target.vendor == "apple";
         let macos_host = matches!(self.get_host(), Ok(host) if host.ends_with("-apple-darwin"));
         let groups: &[(bool, &[&str])] = &[
@@ -5455,10 +5512,12 @@ impl Build {
             // Windows nvcc skips Visual Studio's batch file for cl.exe only
             // when `VSCMD_VER` is set.
             (
-                self.cuda,
+                self.cuda && !cuda_clang,
                 &["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN"],
             ),
-            (self.cuda && msvc_target, &["VSCMD_VER"]),
+            (self.cuda && !cuda_clang && msvc_target, &["VSCMD_VER"]),
+            // Clang's `Cuda.cpp`.
+            (cuda_clang, &["CUDA_PATH"]),
             // Emscripten's `emcc.py` and `tools/config.py`.
             (
                 target.os == "emscripten",
@@ -5792,6 +5851,53 @@ impl Build {
         }
     }
 
+    /// Whether `compiler` compiles CUDA as Clang, host and device code in one,
+    /// rather than as nvcc, which runs a host compiler. See
+    /// [CUDA with Clang](crate#cuda-with-clang).
+    ///
+    /// nvcc gets its host compiler's family, so it is told apart by name as
+    /// well: an nvcc given with [`Build::compiler`] and the flag support probe
+    /// for nvcc are Clang-like when the host compiler is Clang.
+    fn is_cuda_clang(&self, compiler: &Tool) -> bool {
+        self.cuda
+            && !compiler.cuda
+            && compiler.is_like_clang()
+            && !file_stem_contains(&compiler.path, "nvcc")
+    }
+
+    /// The root of the CUDA SDK Clang compiles CUDA with, found the way Clang
+    /// finds it: from `--cuda-path`, `CUDA_PATH`, the `ptxas` in `PATH`, or
+    /// `/usr/local/cuda`.
+    fn clang_cuda_path(&self, compiler: &Tool) -> Option<PathBuf> {
+        for arg in compiler.args.iter().rev() {
+            if let Some(path) = arg
+                .to_str()
+                .and_then(|arg| arg.strip_prefix("--cuda-path="))
+            {
+                return Some(PathBuf::from(path));
+            }
+        }
+        if let Some(path) = self.get_env_overridable("CUDA_PATH") {
+            if !path.is_empty() {
+                return Some(PathBuf::from(&**path));
+            }
+        }
+        let path = self.get_env_overridable("PATH").map(|path| &**path);
+        if let Some(ptxas) = self.which(Path::new("ptxas"), path) {
+            // Clang resolves symbolic links, so that `/usr/bin/ptxas` linking
+            // to `/opt/cuda/bin/ptxas` finds `/opt/cuda`.
+            let mut root = fs::canonicalize(&ptxas).unwrap_or(ptxas);
+            if root.pop() && root.pop() {
+                return Some(root);
+            }
+        }
+        let default = Path::new("/usr/local/cuda");
+        if cfg!(unix) && default.is_dir() {
+            return Some(default.to_owned());
+        }
+        None
+    }
+
     fn cuda_file_count(&self) -> usize {
         self.files
             .iter()
@@ -6089,6 +6195,55 @@ fn is_llvm_mingw_wrapper(clang_path: &Path) -> bool {
             || filename.ends_with_ignore_ascii_case("-w64-mingw32-clang++")
     } else {
         false
+    }
+}
+
+/// Whether `compiler`, the program named by `NVCC`, is Clang rather than
+/// nvcc, by its file name: `clang++`, `clang++-20`, `aarch64-linux-gnu-clang++`.
+fn names_clang(compiler: &Path) -> bool {
+    file_stem_contains(compiler, "clang")
+}
+
+/// Whether the file name of `path`, without its extension and ignoring case,
+/// contains `name`.
+fn file_stem_contains(path: &Path, name: &str) -> bool {
+    match path.file_stem().and_then(OsStr::to_str) {
+        Some(stem) => stem.to_ascii_lowercase().contains(name),
+        None => false,
+    }
+}
+
+/// The directory of the CUDA run-time libraries for `target` in the CUDA SDK
+/// at `root`, if it exists. `cuda_clang` also looks in `lib64`, which Clang
+/// links from.
+fn cuda_lib_dir(root: PathBuf, target: &TargetInfo<'_>, cuda_clang: bool) -> Option<PathBuf> {
+    let mut libdir = root.clone();
+    if cfg!(target_os = "linux") {
+        libdir.push("targets");
+        libdir.push(format!("{}-linux", target.arch));
+        if !libdir.exists() && target.arch == "aarch64" {
+            libdir.pop();
+            libdir.push("sbsa-linux");
+        }
+        libdir.push("lib");
+        if cuda_clang && !libdir.is_dir() {
+            libdir = root.join("lib64");
+        }
+    } else if cfg!(target_env = "msvc") {
+        libdir.push("lib");
+        match target.arch {
+            "aarch64" => libdir.push("arm64"),
+            "x86_64" => libdir.push("x64"),
+            "x86" => libdir.push("Win32"),
+            _ => return None,
+        }
+    } else {
+        return None;
+    }
+    if libdir.is_dir() {
+        Some(libdir)
+    } else {
+        None
     }
 }
 

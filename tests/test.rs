@@ -433,6 +433,166 @@ fn cuda_takes_family_from_host_compiler() {
     }
 }
 
+/// Clang compiles CUDA by itself when `NVCC` names it or it is the compiler,
+/// so it gets flags as for C++: no `-ccbin`, `-Xcompiler` or nvcc's own `-G`
+/// and `--device-c`, and the library isn't device linked.
+#[test]
+fn cuda_with_clang() {
+    let target = "x86_64-unknown-linux-gnu";
+    for from_env in [true, false] {
+        let mut test = Test::gnu();
+        test.shim("clang++");
+        let clang = test.td.path().join("clang++");
+        if from_env {
+            test.env.set("NVCC", &clang);
+        }
+        test.collect_flag_supported_probes();
+        let mut build = test.gcc();
+        build
+            .target(target)
+            .host(target)
+            .cuda(true)
+            .cudart("none")
+            .debug(true)
+            .flag_if_supported("-fno-probed")
+            .archiver(test.td.path().join("ar"))
+            .file("foo.cu")
+            .file("bar.cu");
+        if !from_env {
+            build.compiler(&clang);
+        }
+        build.try_compile("foo").unwrap();
+
+        for src in ["foo.cu", "bar.cu"] {
+            let compile = test.cmd_for_source(src);
+            assert_eq!(compile.program, clang, "from_env: {from_env}");
+            compile
+                .must_have("-fPIC")
+                .must_have("-fno-probed")
+                .must_not_have("-G")
+                .must_not_have("--device-c")
+                .must_not_have("-Xcompiler");
+            assert!(
+                !compile.args.iter().any(|arg| arg.starts_with("-ccbin")),
+                "{:?}",
+                compile.args
+            );
+        }
+        // The probes compile only the host side, for which they have no GPU
+        // to pick.
+        let probes: Vec<_> = (0..)
+            .take_while(|i| {
+                let slot = test.td.path().join(format!("flag-supported-probe{i}"));
+                slot.exists()
+            })
+            .map(|i| test.get_flag_supported_probes(i))
+            .collect();
+        assert!(probes.iter().any(|probe| probe.has("-fno-probed".as_ref())));
+        for probe in probes {
+            probe.must_have("--cuda-host-only");
+        }
+        // Two compiles and the archiver, without a device link.
+        let programs: Vec<_> = (0..)
+            .map(|i| test.td.path().join(format!("out{i}")))
+            .take_while(|path| path.exists())
+            .enumerate()
+            .map(|(i, _)| test.cmd(i))
+            .filter(|cmd| cmd.args.iter().any(|arg| arg.contains("device-link")))
+            .collect();
+        assert!(programs.is_empty(), "from_env: {from_env}");
+    }
+}
+
+/// Clang links the CUDA run-time from the CUDA SDK it compiles with, found
+/// through `CUDA_PATH` when the flags don't name one with `--cuda-path`.
+///
+/// Where the libraries are in the SDK depends on the host: cc looks only on
+/// Linux and MSVC hosts.
+///
+/// This test runs the builds in a subprocess so we can capture and assert on
+/// the emitted cargo metadata.
+#[test]
+fn cuda_with_clang_cudart_search_path() {
+    if let Some(case) = env::var_os("__CC_TEST_CUDA_CLANG_CUDART") {
+        let mut test = Test::gnu();
+        test.shim("clang++");
+        for root in ["env", "flag"] {
+            let root = test.td.path().join(root);
+            for lib in ["targets/x86_64-linux/lib", "lib/x64"] {
+                std::fs::create_dir_all(root.join(lib)).unwrap();
+            }
+            println!("cuda-root={}", root.display());
+        }
+        test.env.set("CUDA_PATH", test.td.path().join("env"));
+        test.env.set("NVCC", test.td.path().join("clang++"));
+        let mut build = test.gcc();
+        build
+            .target("x86_64-unknown-linux-gnu")
+            .host("x86_64-unknown-linux-gnu")
+            .cuda(true)
+            .archiver(test.td.path().join("ar"))
+            .file("foo.cu");
+        if case == "flag" {
+            build.flag(format!(
+                "--cuda-path={}",
+                test.td.path().join("flag").display()
+            ));
+        }
+        build.compile("foo");
+        return;
+    }
+
+    for case in ["env", "flag"] {
+        let output = GlobalEnv::output(
+            Command::new(env::current_exe().unwrap())
+                .env("__CC_TEST_CUDA_CLANG_CUDART", case)
+                .args([
+                    "--exact",
+                    "cuda_with_clang_cudart_search_path",
+                    "--nocapture",
+                ]),
+        );
+        assert!(output.status.success(), "subprocess failed: {:?}", output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let roots: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("cuda-root="))
+            .collect();
+        let root = roots
+            .iter()
+            .find(|root| std::path::Path::new(root).ends_with(case))
+            .unwrap();
+        let lines: Vec<_> = stdout
+            .lines()
+            .filter(|line| {
+                line == &"cargo:rustc-link-lib=cudart_static"
+                    || roots.iter().any(|root| {
+                        line.starts_with(&format!("cargo:rustc-link-search=native={root}"))
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        let lib = if cfg!(target_os = "linux") {
+            Some(
+                std::path::Path::new(root)
+                    .join("targets")
+                    .join("x86_64-linux")
+                    .join("lib"),
+            )
+        } else if cfg!(target_env = "msvc") {
+            Some(std::path::Path::new(root).join("lib").join("x64"))
+        } else {
+            None
+        };
+        let mut expected: Vec<_> = lib
+            .map(|lib| format!("cargo:rustc-link-search=native={}", lib.display()))
+            .into_iter()
+            .collect();
+        expected.push("cargo:rustc-link-lib=cudart_static".to_owned());
+        assert_eq!(lines, expected, "{case}");
+    }
+}
+
 #[test]
 fn gnu_aarch64_none_no_pic() {
     for target in &["aarch64-unknown-none-softfloat", "aarch64-unknown-none"] {
@@ -2146,6 +2306,8 @@ const MASM_ENV: &[&str] = &["ML"];
 const NVCC_ENV: &[&str] = &["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN"];
 /// nvcc on MSVC targets.
 const NVCC_MSVC_ENV: &[&str] = &["VSCMD_VER"];
+/// Clang compiling CUDA.
+const CLANG_CUDA_ENV: &[&str] = &["CUDA_PATH"];
 const EMCC_ENV: &[&str] = &[
     "EMCC_CFLAGS",
     "EMCC_LOCAL_PORTS",
@@ -2179,6 +2341,7 @@ const COMPILER_ENV: &[&[&str]] = &[
     MASM_ENV,
     NVCC_ENV,
     NVCC_MSVC_ENV,
+    CLANG_CUDA_ENV,
     EMCC_ENV,
     XCRUN_ENV,
     APPLE_CLANG_ENV,
@@ -2213,6 +2376,7 @@ fn compiler_env_build(case: &str) {
         "clang-msvc" => (MSVC, LINUX, "clang", "lib.exe"),
         "cuda" => (LINUX, LINUX, "nvcc", "ar"),
         "cuda-msvc" => (MSVC, LINUX, "nvcc", "lib.exe"),
+        "cuda-clang" => (LINUX, LINUX, "clang", "ar"),
         "emscripten" => ("wasm32-unknown-emscripten", LINUX, "clang", "ar"),
         "macos-host" => (LINUX, "aarch64-apple-darwin", "cc", "ar"),
         "ios" | "ios-no-defaults" => ("aarch64-apple-ios", LINUX, "clang", "ar"),
@@ -2248,7 +2412,7 @@ fn compiler_env_build(case: &str) {
             build.try_compile("foo").unwrap();
             build.try_compile("foo").unwrap();
         }
-        "cuda" | "cuda-msvc" => {
+        "cuda" | "cuda-msvc" | "cuda-clang" => {
             build.cuda(true).cudart("none").file("foo.cu");
             build.try_compile("foo").unwrap();
             build.try_compile("foo").unwrap();
@@ -2384,7 +2548,8 @@ fn compiler_env_rerun_msvc() {
     assert_compiler_env(name, "masm-arm", &cl_exe);
 }
 
-/// The same for nvcc, besides the variables of the host compiler.
+/// The same for nvcc, besides the variables of the host compiler, and for
+/// Clang compiling CUDA.
 #[test]
 fn compiler_env_rerun_cuda() {
     if let Some(case) = env::var_os(COMPILER_ENV_CASE) {
@@ -2397,6 +2562,12 @@ fn compiler_env_rerun_cuda() {
         name,
         "cuda-msvc",
         &[GCC_AND_CLANG_ENV, GCC_ENV, NVCC_ENV, NVCC_MSVC_ENV],
+    );
+    // Clang compiles CUDA without nvcc.
+    assert_compiler_env(
+        name,
+        "cuda-clang",
+        &[GCC_AND_CLANG_ENV, CLANG_ENV, CLANG_CUDA_ENV],
     );
 }
 
