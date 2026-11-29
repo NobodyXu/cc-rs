@@ -77,13 +77,19 @@ fn main() {
 
     if env::var("CARGO_FEATURE_TEST_CUDA").is_ok() {
         // Detect if there is CUDA compiler and engage "cuda" feature.
-        let nvcc = match env::var("NVCC") {
+        let nvcc_var = env::var("NVCC");
+        let nvcc = match &nvcc_var {
             Ok(var) => which::which(var),
             Err(_) => which::which("nvcc"),
         };
         if nvcc.is_ok() {
             let mut cuda = cc::Build::new();
             cuda.cuda(true).cudart("static").file("src/cuda.cu");
+            // `NVCC=clang++` compiles CUDA with Clang, whose default GPU can be
+            // older than the CUDA SDK supports.
+            if nvcc_var.map_or(false, |var| var.contains("clang")) {
+                cuda.flag("--offload-arch=sm_75");
+            }
             if target.contains("-linux-gnu") {
                 // `baz` links stdc++ statically above, and rustc rejects a second
                 // mention of it once one has link modifiers.

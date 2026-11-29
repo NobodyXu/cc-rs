@@ -520,6 +520,30 @@ jobs:
       - name: check clean Git workting tree
         uses: $/.github/actions/check-clean-git-working-tree
 
+  cuda-clang:
+    name: Test CUDA with Clang
+    # Ubuntu 24.04 packages CUDA 12.0, which its Clang 18 supports. Clang lags
+    # behind CUDA releases, so NVIDIA's latest SDK may be too new for it.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nvidia-cuda-toolkit
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install --no-install-recommends nvidia-cuda-toolkit clang
+      - run: cargo update
+      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test 'cudart' feature with Clang instead of nvcc
+        run: NVCC=clang++ cargo nextest run --manifest-path dev-tools/cc-test/Cargo.toml --features test_cuda
+      # check that there are no uncommitted changes to prevent bugs like https://github.com/rust-lang/cc-rs/issues/1411
+      - name: check clean Git workting tree
+        uses: $/.github/actions/check-clean-git-working-tree
+
   # Run C code that cc instruments for the sanitizer from `CARGO_CFG_SANITIZE`,
   # in each configuration where cc passes the sanitizer on.
   sanitizers:
@@ -703,6 +727,7 @@ jobs:
       - check-wasm
       - test-wasi
       - cuda
+      - cuda-clang
       - sanitizers
       - msrv
       - clippy
