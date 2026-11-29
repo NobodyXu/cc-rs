@@ -709,6 +709,11 @@ impl ToolFamily {
                 cmd.push_cc_arg("-Z7".into());
             }
             ToolFamily::Gnu | ToolFamily::Clang { .. } => {
+                // `-gdwarf-N` goes first: GCC and Clang take it as `-g2` unless
+                // a level comes after it, so `-g1 -gdwarf-4` is full debug info.
+                if let Some(v) = dwarf_version {
+                    cmd.push_cc_arg(format!("-gdwarf-{v}").into());
+                }
                 match debug_opt {
                     // From https://doc.rust-lang.org/cargo/reference/profiles.html#debug
                     "" | "0" | "false" | "none" => {
@@ -734,9 +739,6 @@ impl ToolFamily {
                         // Err on the side of including too much info rather than too little.
                         cmd.push_cc_arg("-g".into());
                     }
-                }
-                if let Some(v) = dwarf_version {
-                    cmd.push_cc_arg(format!("-gdwarf-{v}").into());
                 }
             }
         }
