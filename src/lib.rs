@@ -1403,6 +1403,30 @@ impl Build {
     /// or also links it with its own `cargo:rustc-link-lib` line or `#[link]`
     /// attribute, still fails to build.
     ///
+    /// The line comes right after the first library that links the C++ stdlib.
+    /// When the package's library is an rlib that is fine: the libraries go
+    /// into the rlib and the unbundled stdlib is linked after it. When the
+    /// libraries are linked directly instead, as for a package without a
+    /// library target or with a `cdylib` or `dylib` library, the lines reach the
+    /// linker in order. A linker that reads static libraries once, in order,
+    /// such as GNU ld, then misses the C++ stdlib symbols of every library
+    /// compiled after the first one; for a shared library this only shows up
+    /// when it is loaded. Set [`cpp_link_stdlib(None)`](Build::cpp_link_stdlib)
+    /// on every `Build` but the one compiled last, so the stdlib comes after all
+    /// of them:
+    ///
+    /// ```no_run
+    /// cc::Build::new()
+    ///     .file("src/a.cpp")
+    ///     .cpp(true)
+    ///     .cpp_link_stdlib(None)
+    ///     .compile("a");
+    /// cc::Build::new()
+    ///     .file("src/b.cpp")
+    ///     .cpp(true)
+    ///     .compile("b");
+    /// ```
+    ///
     /// # Example
     ///
     /// ```no_run
