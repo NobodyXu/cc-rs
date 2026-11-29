@@ -74,6 +74,10 @@ tempfile = "3.0.4"
 libc = { version = "0.2.168", default-features = false, optional = true }
 
 [features]
+# Bundle musl, glibc, Linux and wasi-libc headers, so that Clang can cross
+# compile to Linux and WASI targets without a target sysroot, like `zig cc`.
+# See "Bundled libc headers" in the crate documentation.
+bundled-libc-headers = ["dep:cc-libc-headers"]
 # Collect the compile commands into a `compile_commands.json`, see the
 # `compile_commands` module.
 compile-commands = []
@@ -81,10 +85,6 @@ compile-commands = []
 # so that they aren't broken. This has never enabled `parallel`, so we won't do that.
 jobserver = []
 parallel = ["dep:jobserver", "dep:libc"]
-# Bundle musl, glibc, Linux and wasi-libc headers, so that Clang can cross
-# compile to Linux and WASI targets without a target sysroot, like `zig cc`.
-# See "Bundled libc headers" in the crate documentation.
-bundled-libc-headers = ["dep:cc-libc-headers"]
 
 [lints]
 workspace = true

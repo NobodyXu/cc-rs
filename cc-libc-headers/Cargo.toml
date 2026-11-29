@@ -19,12 +19,12 @@ cc-libc-headers-musl = { path = "musl", version = "0.1.0", optional = true }
 cc-libc-headers-wasi = { path = "wasi", version = "0.1.0", optional = true }
 
 [features]
-default = ["glibc", "musl", "wasi", "mingw"]
+default = ["glibc", "mingw", "musl", "wasi"]
 # The headers of each libc, with the Linux headers for glibc and musl.
 glibc = ["dep:cc-libc-headers-glibc"]
+mingw = ["dep:cc-libc-headers-mingw"]
 musl = ["dep:cc-libc-headers-musl"]
 wasi = ["dep:cc-libc-headers-wasi"]
-mingw = ["dep:cc-libc-headers-mingw"]
 
 [lints]
 workspace = true
