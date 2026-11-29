@@ -1502,9 +1502,16 @@ mod rustc_llvm_tools {
         fs::create_dir_all(&llvm_bin).unwrap();
         fs::copy(&test.gcc, llvm_bin.join("clang")).unwrap();
         fs::copy(&test.gcc, llvm_bin.join("llvm-ar")).unwrap();
-        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+        // Only Apple targets keep Xcode's `ar`, which only knows Mach-O. The
+        // host is the target, so that cc doesn't look for a prefixed `ar`.
+        let target = if cfg!(target_arch = "aarch64") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-apple-darwin"
+        };
+        let (mut cfg, _bin) = build(&mut test, target, &[]);
 
-        cfg.compiler(llvm_bin.join("clang"));
+        cfg.host(target).compiler(llvm_bin.join("clang"));
         assert_eq!(cfg.get_archiver().get_program(), "ar");
         assert_eq!(test.count_cmds_with("--print-search-dirs"), 0);
     }
