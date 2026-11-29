@@ -38,7 +38,7 @@ pub(crate) struct CompilerCommandKey {
 }
 
 impl CompilerCommandKey {
-    fn new(
+    pub(crate) fn new(
         command: &mut dyn Iterator<Item = &OsStr>,
         inherited: EnvSnapshot,
         explicit: Box<EnvVars>,

@@ -22,6 +22,8 @@ fn ar_env() {
 fn various() {
     let mut env = support::GlobalEnv::lock();
     env.remove("AR");
+    // With clang, cc takes the `llvm-ar` next to it.
+    env.remove("CC");
 
     let ar = get_ar_for_target("x86_64-unknown-linux-gnu");
     assert_eq!(ar, "ar");
@@ -53,8 +55,13 @@ fn various() {
     );
 
     let ar = get_ar_for_target("riscv64-linux-android");
-    // If `llvm-ar` is not available on the system, this will fall back to `$target-ar` (e.g., `riscv64-linux-android-ar` in this case)
-    assert!(ar == "llvm-ar" || ar == "riscv64-linux-android-ar");
+    assert!(
+        // `llvm-ar` is an absolute path when it is next to clang, the default
+        // compiler for this target on Windows.
+        ar.ends_with(&maybe_exe("llvm-ar"))
+        // If `llvm-ar` is not available on the system, this will fall back to `$target-ar` (e.g., `riscv64-linux-android-ar` in this case)
+        || ar == "riscv64-linux-android-ar"
+    );
 }
 
 fn get_ar_for_target(target: &'static str) -> String {
