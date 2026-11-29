@@ -376,6 +376,16 @@ impl Test {
         path.exists().then(|| self.execution(path))
     }
 
+    /// How many recorded invocations have the argument `arg`.
+    pub fn count_cmds_with<P: AsRef<OsStr>>(&self, arg: P) -> usize {
+        let arg = arg.as_ref();
+        (0..)
+            .map(|i| self.probe_slot("out", i))
+            .take_while(|path| path.exists())
+            .filter(|path| self.execution(path.clone()).has(arg))
+            .count()
+    }
+
     fn probe_slot(&self, class: &str, i: usize) -> PathBuf {
         self.td.path().join(format!("{class}{i}"))
     }

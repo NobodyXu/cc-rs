@@ -4879,7 +4879,7 @@ impl Build {
                     // `llvm-lib` below, and VxWorks and QNX have archivers of
                     // their own.
                     let compiler = self.get_base_compiler().ok()?;
-                    if !compiler.is_like_clang() {
+                    if !compiler.is_like_clang() || self.is_xcode_clang(&compiler, &target) {
                         return None;
                     }
                     let llvm_tool = format!("llvm-{tool}");
@@ -5949,12 +5949,48 @@ impl Build {
         // on its program search path. The tool of the same LLVM reads the
         // bitcode of `-flto`.
         let next_to = |clang: &Path| check_exe(clang.parent()?.join(tool));
-        clang
+        // Only a symlink is resolved: `fs::canonicalize` gives a `\\?\` path
+        // on Windows.
+        let resolved = clang.as_deref().and_then(|clang| {
+            let meta = fs::symlink_metadata(clang).ok()?;
+            if meta.file_type().is_symlink() {
+                fs::canonicalize(clang).ok()
+            } else {
+                None
+            }
+        });
+        // `zig cc` takes no `--print-search-dirs`, and zig comes with no
+        // `llvm-ar`.
+        let zig_cc = compiler.family == ToolFamily::Clang { zig_cc: true };
+        resolved
             .as_deref()
-            .and_then(|clang| fs::canonicalize(clang).ok())
-            .and_then(|clang| next_to(&clang))
-            .or_else(|| self.search_programs(&compiler.path, tool, &self.cargo_output))
-            .or_else(|| next_to(clang.as_deref()?))
+            .or(clang.as_deref())
+            .and_then(next_to)
+            .or_else(|| {
+                if zig_cc {
+                    return None;
+                }
+                self.search_programs(&compiler.path, tool, &self.cargo_output)
+            })
+            // Only as a fallback, next to the symlink, if clang is one: the
+            // tool there can belong to another LLVM, see above.
+            .or_else(|| next_to(clang.as_deref().filter(|_| resolved.is_some())?))
+    }
+
+    /// Whether `compiler` is Xcode's clang building for an Apple target. Xcode
+    /// has no `llvm-ar`, and its `ar` reads the bitcode of its clang, so cc
+    /// doesn't look for one, which would cost a `clang --print-search-dirs`.
+    fn is_xcode_clang(&self, compiler: &Tool, target: &TargetInfo<'_>) -> bool {
+        if !cfg!(target_vendor = "apple") || target.vendor != "apple" {
+            return false;
+        }
+        if compiler.is_xctoolchain_clang() {
+            return true;
+        }
+        // `/usr/bin/clang` runs Xcode's through `xcrun`.
+        let path = self.get_env_overridable("PATH").map(|path| &**path);
+        self.which(&compiler.path, path)
+            .map_or(false, |clang| clang.starts_with("/usr/bin"))
     }
 
     /// [`Build::find_llvm_tool_next_to_clang`], or else `tool` on `PATH`.

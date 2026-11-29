@@ -1169,8 +1169,9 @@ mod msvc_masm_fallback {
             execution.must_have("-m64");
             assert_eq!(execution.program, llvm_bin.join("llvm-ml"));
         }
-        // `llvm-ml` is next to the binary `clang-cl` is, so cc finds it there
-        // without running `clang-cl --print-search-dirs`.
+        // `llvm-ml` is next to `clang-cl`, so cc finds it there without
+        // running `clang-cl --print-search-dirs`.
+        assert_eq!(test.count_cmds_with("--print-search-dirs"), 0);
     }
 
     #[test]
@@ -1402,6 +1403,7 @@ mod rustc_llvm_tools {
 
         cfg.compiler(llvm_bin.join("clang"));
         assert_eq!(cfg.get_archiver().get_program(), llvm_bin.join("llvm-ar"));
+        assert_eq!(test.count_cmds_with("--print-search-dirs"), 0);
     }
 
     /// As with `/usr/bin/clang-18` linking to `/usr/lib/llvm-18/bin/clang`,
@@ -1451,6 +1453,41 @@ mod rustc_llvm_tools {
 
         cfg.compiler(llvm_bin.join("clang"));
         assert_eq!(cfg.get_archiver().get_program(), llvm_bin.join("llvm-lib"));
+    }
+
+    /// `zig cc` takes no `--print-search-dirs`, so cc must not ask it, which
+    /// would print its error as a warning.
+    #[test]
+    fn zig_cc_search_dirs_dont_run() {
+        let mut test = Test::gnu();
+        test.shim("zig");
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(test.td.path().join("zig"));
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
+        assert_eq!(test.count_cmds_with("--print-search-dirs"), 0);
+    }
+
+    /// Xcode's `ar` reads the bitcode of its clang, so cc doesn't ask Xcode's
+    /// clang for an `llvm-ar`.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn xcode_clang_keeps_ar() {
+        let mut test = Test::gnu();
+        let llvm_bin = test
+            .td
+            .path()
+            .join("XcodeDefault.xctoolchain")
+            .join("usr")
+            .join("bin");
+        fs::create_dir_all(&llvm_bin).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join("clang")).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join("llvm-ar")).unwrap();
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(llvm_bin.join("clang"));
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
+        assert_eq!(test.count_cmds_with("--print-search-dirs"), 0);
     }
 
     #[test]
