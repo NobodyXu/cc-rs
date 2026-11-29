@@ -22,6 +22,8 @@ fn ar_env() {
 fn various() {
     let mut env = support::GlobalEnv::lock();
     env.remove("AR");
+    // With clang, cc takes the `llvm-ar` next to it.
+    env.remove("CC");
 
     let ar = get_ar_for_target("x86_64-unknown-linux-gnu");
     assert_eq!(ar, "ar");
