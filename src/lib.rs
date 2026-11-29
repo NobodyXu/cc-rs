@@ -522,6 +522,56 @@ struct CompilerFlag {
     inherited: EnvSnapshot,
     /// [`Build::env`], which wins over `inherited`.
     explicit: Box<EnvVars>,
+    options: FlagCheckOptions,
+}
+
+/// The builder options that change the command a flag is checked with, other
+/// than those in [`CompilerFlag`]. The check passes them on, so it asks about
+/// the command the compile runs, and they're part of the cache key, since the
+/// clones of a `Build` share the cache but can set them differently.
+///
+/// Flags added with [`Build::flag`] aren't here: the check would then depend
+/// on the order of `flag` and `flag_if_supported` calls. Warning options are
+/// left out too, since the check already fails on any output to stderr.
+#[derive(Clone, Debug, PartialEq)]
+struct FlagCheckOptions {
+    no_default_flags: bool,
+    shell_escaped_flags: Option<bool>,
+    pic: Option<bool>,
+    use_plt: Option<bool>,
+    static_crt: Option<bool>,
+    std: Option<Arc<str>>,
+    cpp_set_stdlib: Option<Arc<str>>,
+    force_frame_pointer: Option<bool>,
+    ccbin: bool,
+}
+
+impl FlagCheckOptions {
+    fn of(build: &Build) -> Self {
+        Self {
+            no_default_flags: build.no_default_flags,
+            shell_escaped_flags: build.shell_escaped_flags,
+            pic: build.pic,
+            use_plt: build.use_plt,
+            static_crt: build.static_crt,
+            std: build.std.clone(),
+            cpp_set_stdlib: build.cpp_set_stdlib.clone(),
+            force_frame_pointer: build.force_frame_pointer,
+            ccbin: build.ccbin,
+        }
+    }
+
+    fn apply(&self, build: &mut Build) {
+        build.no_default_flags = self.no_default_flags;
+        build.shell_escaped_flags = self.shell_escaped_flags;
+        build.pic = self.pic;
+        build.use_plt = self.use_plt;
+        build.static_crt = self.static_crt;
+        build.std.clone_from(&self.std);
+        build.cpp_set_stdlib.clone_from(&self.cpp_set_stdlib);
+        build.force_frame_pointer = self.force_frame_pointer;
+        build.ccbin = self.ccbin;
+    }
 }
 
 enum PrefixMapFlag {
@@ -2060,6 +2110,7 @@ impl Build {
             cuda: self.cuda,
             inherited: self.env.inherited().clone(),
             explicit: self.env.explicit.clone().into_boxed_slice(),
+            options: FlagCheckOptions::of(self),
         }
     }
 
@@ -2119,6 +2170,7 @@ impl Build {
             // that a compiler family already worked out is not worked out
             // again.
             cfg.env = BuildEnv::with_inherited(key.inherited.clone(), key.explicit.to_vec());
+            key.options.apply(&mut cfg);
             cfg.build_cache = Arc::clone(&self.build_cache);
             // The probe's own warnings go where this build's warnings go,
             // including its logger.

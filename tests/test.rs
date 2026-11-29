@@ -588,6 +588,73 @@ fn flag_if_supported_without_out_dir() {
         .must_have("-c");
 }
 
+/// `flag_if_supported` checks the flag with the builder options of the
+/// compile, so the check and the compile run the same command apart from the
+/// flags added with `flag`.
+#[test]
+fn flag_check_uses_builder_options() {
+    // Each `Test` holds the process environment lock, so one at a time.
+    // `no_default_flags`: none of the default flags in the check either.
+    {
+        let mut test = Test::gnu();
+        test.collect_flag_supported_probes();
+        test.gcc()
+            .no_default_flags(true)
+            .flag_if_supported("-Wall")
+            .file("foo.c")
+            .compile("foo");
+        test.cmd(0).must_not_have("-ffunction-sections");
+        test.get_flag_supported_probes(0)
+            .must_have("-Wall")
+            .must_not_have("-ffunction-sections")
+            .must_not_have("-fPIC");
+    }
+
+    // `pic(false)`.
+    {
+        let mut test = Test::gnu();
+        test.collect_flag_supported_probes();
+        test.gcc()
+            .pic(false)
+            .flag_if_supported("-Wall")
+            .file("foo.c")
+            .compile("foo");
+        test.cmd(0).must_not_have("-fPIC");
+        test.get_flag_supported_probes(0)
+            .must_have("-Wall")
+            .must_not_have("-fPIC");
+    }
+
+    // `shell_escaped_flags`: `CFLAGS` is split the same way in the check.
+    let mut test = Test::gnu();
+    test.collect_flag_supported_probes();
+    test.env.set("CFLAGS", "'-DFOO=a b'");
+    test.gcc()
+        .shell_escaped_flags(true)
+        .flag_if_supported("-Wall")
+        .file("foo.c")
+        .compile("foo");
+    test.cmd(0).must_have("-DFOO=a b").must_have("-Wall");
+    test.get_flag_supported_probes(0)
+        .must_have("-DFOO=a b")
+        .must_not_have("'-DFOO=a")
+        .must_not_have("b'");
+}
+
+/// Clones of a `Build` share the flag check cache, so an option that changes
+/// the check is part of its key.
+#[test]
+fn flag_check_cache_key_has_builder_options() {
+    let mut test = Test::gnu();
+    test.collect_flag_supported_probes();
+    let mut build = test.gcc();
+    build.flag_if_supported("-Wall").file("foo.c");
+    build.clone().pic(true).compile("foo");
+    build.clone().pic(false).compile("bar");
+    test.get_flag_supported_probes(0).must_have("-fPIC");
+    test.get_flag_supported_probes(1).must_not_have("-fPIC");
+}
+
 /// cc's own probing invocations run in the environment `Build::env` sets up,
 /// and record only the class of probe a test asks for by name.
 /// <https://github.com/rust-lang/cc-rs/issues/1859>
