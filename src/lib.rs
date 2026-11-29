@@ -5019,19 +5019,24 @@ impl Build {
     ) -> Command {
         // Look only in the `PATH` the tool will run with: `Build::which` would
         // also look in the inherited one, where a tool the command can't run
-        // may be.
+        // may be. Without a `PATH` the command still finds tools in the
+        // default search path of the OS, so it's kept.
         let path = self.get_env_overridable("PATH").map(|path| &**path);
         let program = Path::new(cmd.get_program());
         let found = if program.components().count() > 1 {
             check_exe(program.to_path_buf()).is_some()
         } else {
-            path.map_or(false, |path| {
+            path.map_or(true, |path| {
                 env::split_paths(path).any(|dir| check_exe(dir.join(program)).is_some())
             })
         };
         if found {
             return cmd;
         }
+        // rustup's `llvm-tools` comes with `llvm-ar`, but not with `llvm-lib`
+        // or `llvm-ranlib` (seen in Rust 1.97 on Linux). They're looked for in
+        // case it ever does, so for now MSVC targets get `llvm-ar`, while
+        // arm64ec and `ranlib` find nothing.
         let llvm_tool = format!("llvm-{tool}");
         let llvm_tool = [&*llvm_tool];
         let arm64ec = target.full_arch == "arm64ec";
