@@ -53,8 +53,13 @@ fn various() {
     );
 
     let ar = get_ar_for_target("riscv64-linux-android");
-    // If `llvm-ar` is not available on the system, this will fall back to `$target-ar` (e.g., `riscv64-linux-android-ar` in this case)
-    assert!(ar == "llvm-ar" || ar == "riscv64-linux-android-ar");
+    assert!(
+        // `llvm-ar` is an absolute path when it is next to clang, the default
+        // compiler for this target on Windows.
+        ar.ends_with(&maybe_exe("llvm-ar"))
+        // If `llvm-ar` is not available on the system, this will fall back to `$target-ar` (e.g., `riscv64-linux-android-ar` in this case)
+        || ar == "riscv64-linux-android-ar"
+    );
 }
 
 fn get_ar_for_target(target: &'static str) -> String {

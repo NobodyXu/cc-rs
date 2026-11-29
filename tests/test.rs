@@ -1833,11 +1833,18 @@ fn clang_android() {
     #[cfg(windows)]
     {
         let mut test = Test::new();
-        test.shim("clang").shim("llvm-ar");
+        test.shim("clang");
+        // Not next to clang, which cc would take without the probe below.
+        let ndk_bin = test.td.path().join("ndk-bin");
+        std::fs::create_dir(&ndk_bin).unwrap();
+        std::fs::copy(&test.gcc, ndk_bin.join("llvm-ar.exe")).unwrap();
+        let mut path = vec![test.td.path().to_owned(), ndk_bin];
+        path.extend(env::split_paths(&env::var_os("PATH").unwrap()));
         test.collect_ar_detection_probes();
         test.gcc()
             .target(target)
             .host("x86_64-pc-windows-msvc")
+            .env("PATH", env::join_paths(path).unwrap())
             .file("foo.c")
             .compile("foo");
         test.cmd(0).must_have("--target=arm-linux-androideabi");
@@ -1846,6 +1853,18 @@ fn clang_android() {
         // finds the `llvm-ar` this test put on `PATH` rather than falling
         // back to a target-prefixed name that is not there.
         test.get_ar_detection_probes(0).must_have("--version");
+
+        // The `llvm-ar` next to clang is taken without the probe. Only one
+        // `Test` may be alive at a time.
+        drop(test);
+        let test = Test::new();
+        test.shim("clang").shim("llvm-ar");
+        let ar = test
+            .gcc()
+            .target(target)
+            .host("x86_64-pc-windows-msvc")
+            .get_archiver();
+        assert_eq!(ar.get_program(), test.td.path().join("llvm-ar.exe"));
     }
 
     // On non-Windows, we do use the shims, so make sure that we use the shim
