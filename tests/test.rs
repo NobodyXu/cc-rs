@@ -3252,15 +3252,10 @@ fn cpp_link_stdlib_static_metadata() {
             "static=baz"
         ]
     );
-    // The state is per `Build`, not global.
+    // So do separate `Build`s: rustc gets the lines of the whole build script.
     assert_eq!(
         link_lib_lines("two-builds", &[]),
-        [
-            "static=foo",
-            "static:-bundle=stdc++",
-            "static=bar",
-            "static:-bundle=stdc++"
-        ]
+        ["static=foo", "static:-bundle=stdc++", "static=bar"]
     );
     // A compile that emits no metadata doesn't use up the one emission.
     assert_eq!(
