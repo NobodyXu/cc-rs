@@ -97,6 +97,9 @@
 //!   `-nologo`, even when it is named `ar`. So set it to a tool that takes
 //!   them, such as `lib.exe` or `llvm-lib`. Only an archiver whose file name
 //!   contains `llvm-ar` gets `ar` style arguments there.
+//!   When the archiver cc would pick can't be found, cc uses the `llvm-ar` of
+//!   rustup's `llvm-tools` component for the `rustc` Cargo builds with
+//!   (`RUSTC`), if that is installed.
 //! * `ARFLAGS` - a series of space separated flags passed to the archiver,
 //!   before those from [`Build::ar_flag`].
 //! * `RANLIB` and `RANLIBFLAGS` - the `ranlib` executable and its flags that
@@ -4885,7 +4888,7 @@ impl Build {
         let tool = match tool_opt {
             Some(t) => t,
             None => {
-                if target.os == "android" {
+                let cmd = if target.os == "android" {
                     name = format!("llvm-{tool}").into();
                     // This probe decides which archiver the build uses, so it has
                     // to run in the environment the build was configured with: a
@@ -4994,11 +4997,64 @@ impl Build {
                 } else {
                     name = tool.into();
                     self.cmd(&name)
-                }
+                };
+                self.unless_missing_rustc_llvm_tool(cmd, &mut name, &target, tool)
             }
         };
 
         Ok((tool, name, any_args))
+    }
+
+    /// `cmd`, the archiver or ranlib `tool` cc picked by default, if it can be
+    /// found, and otherwise the LLVM one that comes with Rust, if rustup's
+    /// `llvm-tools` component is installed, so that a missing `ar` doesn't
+    /// fail the build. MSVC targets take `llvm-lib`, or else `llvm-ar`, which
+    /// [`Build::assemble_progressive`] knows to give the arguments of `ar`.
+    fn unless_missing_rustc_llvm_tool(
+        &self,
+        cmd: Command,
+        name: &mut PathBuf,
+        target: &TargetInfo<'_>,
+        tool: &str,
+    ) -> Command {
+        // Look only in the `PATH` the tool will run with: `Build::which` would
+        // also look in the inherited one, where a tool the command can't run
+        // may be.
+        let path = self.get_env_overridable("PATH").map(|path| &**path);
+        let program = Path::new(cmd.get_program());
+        let found = if program.components().count() > 1 {
+            check_exe(program.to_path_buf()).is_some()
+        } else {
+            path.map_or(false, |path| {
+                env::split_paths(path).any(|dir| check_exe(dir.join(program)).is_some())
+            })
+        };
+        if found {
+            return cmd;
+        }
+        let llvm_tool = format!("llvm-{tool}");
+        let llvm_tool = [&*llvm_tool];
+        let arm64ec = target.full_arch == "arm64ec";
+        let candidates: &[&str] = if target.env != "msvc" {
+            &llvm_tool
+        } else if arm64ec {
+            // `llvm-ar` takes no `/machine:arm64ec`, which these objects need.
+            &["llvm-lib"]
+        } else {
+            &["llvm-lib", "llvm-ar"]
+        };
+        for candidate in candidates {
+            if let Some(found) = self.find_rustc_llvm_tool(candidate) {
+                let mut cmd = self.cmd(&found);
+                // As for the `llvm-lib` cc finds itself.
+                if arm64ec {
+                    cmd.arg("/machine:arm64ec");
+                }
+                *name = found;
+                return cmd;
+            }
+        }
+        cmd
     }
 
     /// The GNU toolchain prefix of the targets that have one, sorted by target,
@@ -5852,6 +5908,13 @@ impl Build {
                 path.push(tool);
                 self.which(&path, None)
             })
+    }
+
+    /// Find the LLVM tool `tool`, such as `llvm-ar`, that comes with Rust: in
+    /// the sysroot of the `rustc` Cargo builds with, where rustup's
+    /// `llvm-tools` component installs it.
+    fn find_rustc_llvm_tool(&self, tool: &str) -> Option<PathBuf> {
+        check_exe(self.env.inherited().rustc_tools_dir()?.join(tool))
     }
 
     fn find_msvc_tools_find(&self, target: &TargetInfo<'_>, tool: &str) -> Option<Command> {

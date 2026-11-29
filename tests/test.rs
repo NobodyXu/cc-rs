@@ -1242,6 +1242,150 @@ mod msvc_masm_fallback {
     }
 }
 
+/// The LLVM tools that come with Rust, in the sysroot of a stand-in `RUSTC`.
+// A Windows host with Visual Studio finds `lib.exe` there, and the shims in
+// `PATH`-only folders here have no `.exe` suffix.
+#[cfg(not(windows))]
+mod rustc_llvm_tools {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::Test;
+
+    const HOST: &str = "x86_64-unknown-linux-gnu";
+
+    /// A build whose only `PATH` is the test folder, with `RUSTC` standing in
+    /// for a rustup toolchain that has the LLVM `tools` in its sysroot.
+    fn build(test: &mut Test, target: &str, tools: &[&str]) -> (cc::Build, PathBuf) {
+        let sysroot = test.td.path().join("sysroot");
+        let bin = sysroot.join("lib").join("rustlib").join(HOST).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in tools {
+            fs::copy(&test.gcc, bin.join(tool)).unwrap();
+        }
+        test.shim("rustc");
+        test.env.set("PATH", test.td.path());
+        test.env.set("RUSTC", test.td.path().join("rustc"));
+        test.env.set("HOST", HOST);
+        test.env.set("CC_SHIM_SYSROOT", &sysroot);
+
+        let mut cfg = cc::Build::new();
+        cfg.set_envs_snapshot(test.env.iter())
+            .target(target)
+            .host(HOST)
+            .opt_level(2)
+            .debug(false)
+            .out_dir(test.td.path())
+            .env("CC_SHIM_OUT_DIR", test.td.path());
+        (cfg, bin)
+    }
+
+    #[test]
+    fn llvm_ar_when_ar_is_missing() {
+        let mut test = Test::new();
+        test.shim("cc");
+        let (mut cfg, bin) = build(&mut test, HOST, &["llvm-ar"]);
+        cfg.file("foo.c").compile("foo");
+
+        let archive = test.cmd_for_source("cqD");
+        assert_eq!(archive.program, bin.join("llvm-ar"));
+        archive.must_have(test.td.path().join("libfoo.a"));
+    }
+
+    #[test]
+    fn ar_on_path_is_kept() {
+        let mut test = Test::gnu();
+        let (mut cfg, _bin) = build(&mut test, HOST, &["llvm-ar"]);
+        cfg.file("foo.c").compile("foo");
+
+        test.cmd_for_source("cqD").must_run("ar");
+    }
+
+    #[test]
+    fn ar_only_on_the_inherited_path_is_missing() {
+        let mut test = Test::gnu();
+        let (mut cfg, bin) = build(&mut test, HOST, &["llvm-ar"]);
+        let empty = test.td.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        // The archiver runs with this `PATH`, where there is no `ar`.
+        cfg.env("PATH", &empty);
+
+        assert_eq!(cfg.get_archiver().get_program(), bin.join("llvm-ar"));
+    }
+
+    #[test]
+    fn no_llvm_tools() {
+        let mut test = Test::new();
+        test.shim("cc");
+        let (cfg, _bin) = build(&mut test, HOST, &[]);
+
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
+    }
+
+    #[test]
+    fn llvm_ranlib_only_if_there() {
+        {
+            let mut test = Test::new();
+            test.shim("cc");
+            let (cfg, _bin) = build(&mut test, HOST, &["llvm-ar"]);
+            assert_eq!(cfg.get_ranlib().get_program(), "ranlib");
+        }
+
+        let mut test = Test::new();
+        test.shim("cc");
+        let (cfg, bin) = build(&mut test, HOST, &["llvm-ar", "llvm-ranlib"]);
+        assert_eq!(cfg.get_ranlib().get_program(), bin.join("llvm-ranlib"));
+    }
+
+    #[test]
+    fn msvc_llvm_ar_when_lib_exe_is_missing() {
+        let mut test = Test::new();
+        test.shim("cl");
+        let (mut cfg, bin) = build(&mut test, "x86_64-pc-windows-msvc", &["llvm-ar"]);
+        cfg.compiler(test.td.path().join("cl"))
+            .file("foo.c")
+            .compile("foo");
+
+        // `llvm-ar` gets the arguments of `ar`, not those of `lib.exe`.
+        let archive = test.cmd_for_source("cqD");
+        assert_eq!(archive.program, bin.join("llvm-ar"));
+        archive.must_not_have("-nologo");
+    }
+
+    #[test]
+    fn msvc_prefers_llvm_lib() {
+        let mut test = Test::new();
+        test.shim("cl");
+        let (cfg, bin) = build(
+            &mut test,
+            "x86_64-pc-windows-msvc",
+            &["llvm-ar", "llvm-lib"],
+        );
+
+        assert_eq!(cfg.get_archiver().get_program(), bin.join("llvm-lib"));
+    }
+
+    #[test]
+    fn arm64ec_llvm_lib_gets_machine() {
+        let target = "arm64ec-pc-windows-msvc";
+        {
+            // `llvm-ar` can't be told the machine type, so it isn't used.
+            let mut test = Test::new();
+            test.shim("cl");
+            let (cfg, _bin) = build(&mut test, target, &["llvm-ar"]);
+            assert_eq!(cfg.get_archiver().get_program(), "lib.exe");
+        }
+
+        let mut test = Test::new();
+        test.shim("cl");
+        let (cfg, bin) = build(&mut test, target, &["llvm-ar", "llvm-lib"]);
+        let archiver = cfg.get_archiver();
+        assert_eq!(archiver.get_program(), bin.join("llvm-lib"));
+        let args: Vec<_> = archiver.get_args().collect();
+        assert_eq!(args, ["/machine:arm64ec"]);
+    }
+}
+
 #[test]
 fn gnu_apple_sysroot() {
     let targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
