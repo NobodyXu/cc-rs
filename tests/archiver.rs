@@ -22,6 +22,9 @@ fn ar_env() {
 fn various() {
     let mut env = support::GlobalEnv::lock();
     env.remove("AR");
+    // With a clang compiler, such as `CC=clang` in CI, cc takes the `llvm-ar`
+    // that comes with it, so check the default archiver with GCC.
+    env.set("CC", "gcc");
 
     let ar = get_ar_for_target("x86_64-unknown-linux-gnu");
     assert_eq!(ar, "ar");
@@ -31,6 +34,7 @@ fn various() {
 
     let ar = get_ar_for_target("riscv64gc-unknown-openbsd");
     assert_eq!(ar, "ar");
+    env.remove("CC");
 
     let ar = get_ar_for_target("i686-wrs-vxworks");
     assert_eq!(ar, "wr-ar");
