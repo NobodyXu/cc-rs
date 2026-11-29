@@ -1314,6 +1314,19 @@ mod rustc_llvm_tools {
     }
 
     #[test]
+    fn no_path_keeps_ar() {
+        let mut test = Test::new();
+        test.shim("cc");
+        let (mut cfg, _bin) = build(&mut test, HOST, &["llvm-ar"]);
+        // Without a `PATH`, the OS looks in its default folders, which may
+        // have `ar`, so cc can't tell that it's missing.
+        test.env.remove("PATH");
+        cfg.set_envs_snapshot(test.env.iter());
+
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
+    }
+
+    #[test]
     fn no_llvm_tools() {
         let mut test = Test::new();
         test.shim("cc");
@@ -1322,6 +1335,8 @@ mod rustc_llvm_tools {
         assert_eq!(cfg.get_archiver().get_program(), "ar");
     }
 
+    // rustup's `llvm-tools` has no `llvm-ranlib` today, see
+    // `unless_missing_rustc_llvm_tool`.
     #[test]
     fn llvm_ranlib_only_if_there() {
         {
@@ -1352,6 +1367,8 @@ mod rustc_llvm_tools {
         archive.must_not_have("-nologo");
     }
 
+    // rustup's `llvm-tools` has no `llvm-lib` today, see
+    // `unless_missing_rustc_llvm_tool`, so this is in case it ever does.
     #[test]
     fn msvc_prefers_llvm_lib() {
         let mut test = Test::new();
@@ -1365,6 +1382,8 @@ mod rustc_llvm_tools {
         assert_eq!(cfg.get_archiver().get_program(), bin.join("llvm-lib"));
     }
 
+    // Without an `llvm-lib` in rustup's `llvm-tools`, arm64ec doesn't fall back
+    // today, see `unless_missing_rustc_llvm_tool`.
     #[test]
     fn arm64ec_llvm_lib_gets_machine() {
         let target = "arm64ec-pc-windows-msvc";
