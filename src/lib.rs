@@ -5032,9 +5032,10 @@ impl Build {
             return cmd;
         }
         let llvm_tool = format!("llvm-{tool}");
+        let llvm_tool = [llvm_tool.as_str()];
         let arm64ec = target.full_arch == "arm64ec";
         let candidates: &[&str] = if target.env != "msvc" {
-            &[&llvm_tool]
+            &llvm_tool
         } else if arm64ec {
             // `llvm-ar` takes no `/machine:arm64ec`, which these objects need.
             &["llvm-lib"]
