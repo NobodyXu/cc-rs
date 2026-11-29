@@ -1169,9 +1169,8 @@ mod msvc_masm_fallback {
             execution.must_have("-m64");
             assert_eq!(execution.program, llvm_bin.join("llvm-ml"));
         }
-        // One lookup serves both files.
-        test.cmd_for_source("--print-search-dirs")
-            .must_run("clang-cl");
+        // `llvm-ml` is next to the binary `clang-cl` is, so cc finds it there
+        // without running `clang-cl --print-search-dirs`.
     }
 
     #[test]
@@ -1383,6 +1382,105 @@ mod rustc_llvm_tools {
         assert_eq!(archiver.get_program(), bin.join("llvm-lib"));
         let args: Vec<_> = archiver.get_args().collect();
         assert_eq!(args, ["/machine:arm64ec"]);
+    }
+
+    /// Put clang and `llvm-ar` in a folder that is not on `PATH`, so that
+    /// `llvm-ar` can only be found through clang.
+    fn clang_with_llvm_ar(test: &Test, compiler: &str) -> PathBuf {
+        let llvm_bin = test.td.path().join("llvm").join("bin");
+        fs::create_dir_all(&llvm_bin).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join(compiler)).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join("llvm-ar")).unwrap();
+        llvm_bin
+    }
+
+    #[test]
+    fn llvm_ar_next_to_clang_wins() {
+        let mut test = Test::gnu();
+        let llvm_bin = clang_with_llvm_ar(&test, "clang");
+        let (mut cfg, _bin) = build(&mut test, "aarch64-unknown-linux-gnu", &["llvm-ar"]);
+
+        cfg.compiler(llvm_bin.join("clang"));
+        assert_eq!(cfg.get_archiver().get_program(), llvm_bin.join("llvm-ar"));
+    }
+
+    /// As with `/usr/bin/clang-18` linking to `/usr/lib/llvm-18/bin/clang`,
+    /// where `/usr/bin/llvm-ar` can belong to another LLVM.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_ar_next_to_the_clang_it_links_to_wins() {
+        let mut test = Test::gnu();
+        let llvm_bin = clang_with_llvm_ar(&test, "clang");
+        let usr_bin = test.td.path().join("usr").join("bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        std::os::unix::fs::symlink(llvm_bin.join("clang"), usr_bin.join("clang-18")).unwrap();
+        fs::copy(&test.gcc, usr_bin.join("llvm-ar")).unwrap();
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(usr_bin.join("clang-18"));
+        assert_eq!(
+            cfg.get_archiver().get_program(),
+            fs::canonicalize(&llvm_bin).unwrap().join("llvm-ar")
+        );
+    }
+
+    #[test]
+    fn llvm_ar_next_to_gcc_is_ignored() {
+        let mut test = Test::gnu();
+        let llvm_bin = clang_with_llvm_ar(&test, "gcc");
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(llvm_bin.join("gcc"));
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
+    }
+
+    /// Put plain clang and `llvm-lib` in a folder that is not on `PATH`.
+    fn clang_with_llvm_lib(test: &Test) -> PathBuf {
+        let llvm_bin = test.td.path().join("llvm").join("bin");
+        fs::create_dir_all(&llvm_bin).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join("clang")).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join("llvm-lib")).unwrap();
+        llvm_bin
+    }
+
+    #[test]
+    fn msvc_clang_takes_llvm_lib_next_to_it() {
+        let mut test = Test::new();
+        let llvm_bin = clang_with_llvm_lib(&test);
+        let (mut cfg, _bin) = build(&mut test, "x86_64-pc-windows-msvc", &[]);
+
+        cfg.compiler(llvm_bin.join("clang"));
+        assert_eq!(cfg.get_archiver().get_program(), llvm_bin.join("llvm-lib"));
+    }
+
+    #[test]
+    fn msvc_clang_ignores_llvm_lib_on_path() {
+        let mut test = Test::new();
+        test.shim("clang");
+        let other = test.td.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::copy(&test.gcc, other.join("llvm-lib")).unwrap();
+        let (mut cfg, _bin) = build(&mut test, "x86_64-pc-windows-msvc", &[]);
+
+        let path = std::env::join_paths([test.td.path(), &other]).unwrap();
+        cfg.compiler(test.td.path().join("clang")).env("PATH", path);
+        // An `llvm-lib` from `PATH` can belong to another LLVM.
+        assert_eq!(cfg.get_archiver().get_program(), "lib.exe");
+    }
+
+    #[test]
+    fn clang_search_dirs_run_once() {
+        let mut test = Test::gnu();
+        test.shim("clang");
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(test.td.path().join("clang"));
+        // This clang has no `llvm-ar`, so every lookup asks it for its search
+        // dirs, here or in a clone of the build.
+        for cfg in [cfg.clone(), cfg.clone(), cfg] {
+            assert_eq!(cfg.get_archiver().get_program(), "ar");
+        }
+        test.cmd_for_source("--print-search-dirs").must_run("clang");
     }
 }
 

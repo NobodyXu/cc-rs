@@ -97,9 +97,10 @@
 //!   `-nologo`, even when it is named `ar`. So set it to a tool that takes
 //!   them, such as `lib.exe` or `llvm-lib`. Only an archiver whose file name
 //!   contains `llvm-ar` gets `ar` style arguments there.
-//!   When the archiver cc would pick can't be found, cc uses the `llvm-ar` of
-//!   rustup's `llvm-tools` component for the `rustc` Cargo builds with
-//!   (`RUSTC`), if that is installed.
+//!   When it is not set and the compiler is clang, cc uses the `llvm-ar` that
+//!   comes with clang, if there is one. When the archiver cc would pick can't
+//!   be found, cc uses the `llvm-ar` of rustup's `llvm-tools` component for
+//!   the `rustc` Cargo builds with (`RUSTC`), if that is installed.
 //! * `ARFLAGS` - a series of space separated flags passed to the archiver,
 //!   before those from [`Build::ar_flag`].
 //! * `RANLIB` and `RANLIBFLAGS` - the `ranlib` executable and its flags that
@@ -500,7 +501,7 @@ use build_env::{BuildEnv, EnvSnapshot, EnvVars};
 
 mod tool;
 pub use tool::Tool;
-use tool::{CompilerFamilyLookupCache, CppStdlibLookupCache, ToolFamily};
+use tool::{CompilerCommandKey, CompilerFamilyLookupCache, CppStdlibLookupCache, ToolFamily};
 
 mod tempfile;
 
@@ -542,6 +543,9 @@ struct BuildCache {
     /// The variables `cargo:rerun-if-env-changed` was printed for.
     emitted_rerun_if_env_changed: Mutex<Vec<Box<str>>>,
     known_flag_support_status_cache: RwLock<VecMap<CompilerFlag, VecMap<Box<OsStr>, bool>>>,
+    /// The `programs` line of `<compiler> --print-search-dirs`, or `None` if
+    /// the compiler gave none, see [`Build::program_search_dirs`].
+    program_search_dirs_cache: RwLock<VecMap<CompilerCommandKey, Option<Arc<OsStr>>>>,
     warned_about_msvc_linker_flags: AtomicBool,
 }
 
@@ -3849,7 +3853,7 @@ impl Build {
         let path = self.get_env_overridable("PATH").map(|path| &**path);
         if matches!(target.arch, "x86" | "x86_64") && self.which(Path::new(tool), path).is_none() {
             let llvm_ml = self
-                .find_llvm_tool_next_to_clang_cl(compiler, "llvm-ml")
+                .find_llvm_tool_next_to_clang(compiler, "llvm-ml")
                 .or_else(|| self.which(Path::new("llvm-ml"), path));
             if let Some(llvm_ml) = llvm_ml {
                 return self.msvc_macro_assembler_tool(llvm_ml);
@@ -4866,20 +4870,28 @@ impl Build {
                         name = format!("em{tool}").into();
                         Some(self.cmd(&name))
                     }
-                } else if target.arch == "wasm32" || target.arch == "wasm64" {
-                    // Formally speaking one should be able to use this approach,
-                    // parsing -print-search-dirs output, to cover all clang targets,
-                    // including Android SDKs and other cross-compilation scenarios...
-                    // And even extend it to gcc targets by searching for "ar" instead
-                    // of "llvm-ar"...
+                } else if target.env != "msvc" && !matches!(target.os, "vxworks" | "nto" | "qnx") {
+                    // The LLVM archiver that comes with clang matches the objects
+                    // it writes, including the LLVM bitcode of `-flto`, which
+                    // other archivers can't index, and it is there when clang
+                    // cross-compiles, for example to wasm or with an Android NDK,
+                    // where no `ar` for the target is. MSVC targets look for
+                    // `llvm-lib` below, and VxWorks and QNX have archivers of
+                    // their own.
                     let compiler = self.get_base_compiler().ok()?;
-                    if compiler.is_like_clang() {
-                        name = format!("llvm-{tool}").into();
-                        self.search_programs(&compiler.path, &name, &self.cargo_output)
-                            .map(|name| self.cmd(name))
-                    } else {
-                        None
+                    if !compiler.is_like_clang() {
+                        return None;
                     }
+                    let llvm_tool = format!("llvm-{tool}");
+                    // Where clang has none, `ar` doesn't know wasm objects, so
+                    // one from `PATH` is still better.
+                    let path = if target.arch == "wasm32" || target.arch == "wasm64" {
+                        self.find_llvm_tool_next_to_clang_or_on_path(&compiler, &llvm_tool)
+                    } else {
+                        self.find_llvm_tool_next_to_clang(&compiler, &llvm_tool)
+                    }?;
+                    name.clone_from(&path);
+                    Some(self.cmd(path))
                 } else {
                     None
                 }
@@ -4913,9 +4925,14 @@ impl Build {
 
                     let compiler = self.get_base_compiler()?;
 
-                    let mut cmd = if let Some(lib) =
-                        self.find_llvm_tool_next_to_clang_cl(&compiler, "llvm-lib")
-                    {
+                    // clang-cl also takes an `llvm-lib` from `PATH`, as it always
+                    // has; plain clang only the one that comes with it.
+                    let llvm_lib = if compiler.is_like_clang_cl() {
+                        self.find_llvm_tool_next_to_clang_or_on_path(&compiler, "llvm-lib")
+                    } else {
+                        self.find_llvm_tool_next_to_clang(&compiler, "llvm-lib")
+                    };
+                    let mut cmd = if let Some(lib) = llvm_lib {
                         name = lib;
                         self.cmd(&name)
                     } else {
@@ -5878,35 +5895,81 @@ impl Build {
         prog: &Path,
         cargo_output: &CargoOutput,
     ) -> Option<PathBuf> {
-        let search_dirs = run_output(
-            self.cmd(cc).arg("--print-search-dirs"),
+        let dirs = self.program_search_dirs(cc, cargo_output)?;
+        env::split_paths(&dirs).find_map(|dir| check_exe(dir.join(prog)))
+    }
+
+    /// The `programs` line of `cc --print-search-dirs`, run at most once per
+    /// compiler and environment of a build and its clones: cc looks up the
+    /// archiver several times for each library, and each lookup with clang
+    /// can end up here.
+    fn program_search_dirs(&self, cc: &Path, cargo_output: &CargoOutput) -> Option<Arc<OsStr>> {
+        let arg = OsStr::new("--print-search-dirs");
+        let key = CompilerCommandKey::new(
+            &mut [cc.as_os_str(), arg].iter().copied(),
+            self.env.inherited().clone(),
+            self.env.explicit.clone().into_boxed_slice(),
+        );
+        let cache = &self.build_cache.program_search_dirs_cache;
+        if let Some(dirs) = cache.read().unwrap().get(&key) {
+            return dirs.clone();
+        }
+        let dirs = run_output(
+            self.cmd(cc).arg(arg),
             // this doesn't concern the compilation so we always want to show warnings.
             &cargo_output.for_detection_cmd(),
         )
-        .ok()?;
-        // clang driver appears to be forcing UTF-8 output even on Windows,
-        // hence from_utf8 is assumed to be usable in all cases.
-        let search_dirs = core::str::from_utf8(&search_dirs).ok()?;
-        for dirs in search_dirs.split(['\r', '\n']) {
-            if let Some(path) = dirs.strip_prefix("programs: =") {
-                return self.which(prog, Some(OsStr::new(path)));
-            }
-        }
-        None
+        .ok()
+        .and_then(|search_dirs| {
+            // clang driver appears to be forcing UTF-8 output even on Windows,
+            // hence from_utf8 is assumed to be usable in all cases.
+            let search_dirs = core::str::from_utf8(&search_dirs).ok()?;
+            search_dirs
+                .split(['\r', '\n'])
+                .find_map(|dirs| dirs.strip_prefix("programs: ="))
+                .map(|dirs| OsStr::new(dirs).into())
+        });
+        cache.write().unwrap().insert(key, dirs.clone());
+        dirs
     }
 
     /// Find the LLVM tool `tool`, such as `llvm-lib`, that comes with
-    /// `compiler` if it is clang-cl: on its program search path, or next to it.
-    fn find_llvm_tool_next_to_clang_cl(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
-        if !compiler.is_like_clang_cl() {
+    /// `compiler` if it is clang or clang-cl: next to the binary it links to,
+    /// on its program search path, or next to it.
+    fn find_llvm_tool_next_to_clang(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
+        if !compiler.is_like_clang() && !compiler.is_like_clang_cl() {
             return None;
         }
-        self.search_programs(&compiler.path, Path::new(tool), &self.cargo_output)
+        let tool = Path::new(tool);
+        // The `PATH` the compiler runs with.
+        let path = self.get_env_overridable("PATH").map(|path| &**path);
+        let clang = self.which(&compiler.path, path);
+        // Distributions link `/usr/bin/clang-18` to `/usr/lib/llvm-18/bin/clang`
+        // and put `/usr/bin`, whose `llvm-ar` can belong to another LLVM, first
+        // on its program search path. The tool of the same LLVM reads the
+        // bitcode of `-flto`.
+        let next_to = |clang: &Path| check_exe(clang.parent()?.join(tool));
+        clang
+            .as_deref()
+            .and_then(|clang| fs::canonicalize(clang).ok())
+            .and_then(|clang| next_to(&clang))
+            .or_else(|| self.search_programs(&compiler.path, tool, &self.cargo_output))
+            .or_else(|| next_to(clang.as_deref()?))
+    }
+
+    /// [`Build::find_llvm_tool_next_to_clang`], or else `tool` on `PATH`.
+    fn find_llvm_tool_next_to_clang_or_on_path(
+        &self,
+        compiler: &Tool,
+        tool: &str,
+    ) -> Option<PathBuf> {
+        if !compiler.is_like_clang() && !compiler.is_like_clang_cl() {
+            return None;
+        }
+        self.find_llvm_tool_next_to_clang(compiler, tool)
             .or_else(|| {
-                let mut path = self.which(&compiler.path, None)?;
-                path.pop();
-                path.push(tool);
-                self.which(&path, None)
+                let path = self.get_env_overridable("PATH").map(|path| &**path);
+                self.which(Path::new(tool), path)
             })
     }
 
