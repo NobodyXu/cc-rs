@@ -469,6 +469,9 @@ enum ProbeKind {
     ArDetection,
     /// Working out which C++ standard library a compiler uses.
     CppStdlibDetection,
+    /// Listing the directories a compiler searches for headers.
+    #[cfg(feature = "bundled-libc-headers")]
+    IncludeDirs,
 }
 
 impl ProbeKind {
@@ -479,6 +482,8 @@ impl ProbeKind {
             Self::FlagSupportCheck => "CC_SHIM_OUT_FILES_FOR_FLAG_SUPPORT_CHECK",
             Self::ArDetection => "CC_SHIM_OUT_FILES_FOR_AR_DETECTION",
             Self::CppStdlibDetection => "CC_SHIM_OUT_FILES_FOR_CPP_STDLIB_DETECTION",
+            #[cfg(feature = "bundled-libc-headers")]
+            Self::IncludeDirs => "CC_SHIM_OUT_FILES_FOR_INCLUDE_DIRS",
         }
     }
 
@@ -490,6 +495,8 @@ impl ProbeKind {
             Self::FlagSupportCheck => "CC_SHIM_STDOUT_FOR_FLAG_SUPPORT_CHECK",
             Self::ArDetection => "CC_SHIM_STDOUT_FOR_AR_DETECTION",
             Self::CppStdlibDetection => "CC_SHIM_STDOUT_FOR_CPP_STDLIB_DETECTION",
+            #[cfg(feature = "bundled-libc-headers")]
+            Self::IncludeDirs => "CC_SHIM_STDOUT_FOR_INCLUDE_DIRS",
         }
     }
 }
@@ -720,6 +727,11 @@ pub(crate) trait CommandExt {
 
     /// Apply a compiler's environment to its C++ standard library probe.
     fn set_cpp_stdlib_detection_env(&mut self, env: &EnvVars) -> &mut Self;
+
+    /// Apply the `Build`'s environment to the probe for a compiler's include
+    /// directories.
+    #[cfg(feature = "bundled-libc-headers")]
+    fn set_include_dirs_env(&mut self, env: &BuildEnv) -> &mut Self;
 }
 
 impl CommandExt for Command {
@@ -742,6 +754,13 @@ impl CommandExt for Command {
 
     fn set_cpp_stdlib_detection_env(&mut self, env: &EnvVars) -> &mut Self {
         set_probe_env(self, env, ProbeKind::CppStdlibDetection);
+        self
+    }
+
+    #[cfg(feature = "bundled-libc-headers")]
+    fn set_include_dirs_env(&mut self, env: &BuildEnv) -> &mut Self {
+        env.inherited().apply(self);
+        set_probe_env(self, &env.explicit, ProbeKind::IncludeDirs);
         self
     }
 }

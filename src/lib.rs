@@ -175,6 +175,12 @@
 //!   Clang resource folder that `cc` passes with `--sysroot` and
 //!   `-resource-dir`. For C++, `cc` also links `libc++` and `libc++abi` from the
 //!   sysroot's `lib` folder.
+//! * `CC_BUNDLED_LIBC_HEADERS` - with the `bundled-libc-headers` feature,
+//!   whether Clang or GCC compiles with the bundled libc headers: `0`,
+//!   `false` or `no` turns them off, any other value turns them on, also when
+//!   not cross compiling, and also for GCC. See [Bundled libc headers](#bundled-libc-headers).
+//! * `CC_GLIBC_VERSION` - with the bundled libc headers, the glibc release
+//!   whose API they expose on glibc targets, such as `2.28`, instead of 2.17.
 //! * `VCINSTALLDIR` - set by a Visual Studio developer command prompt. On
 //!   Windows, `cc` then takes `cl.exe`, `lib.exe` and the other MSVC tools from
 //!   `PATH`, or from the Visual Studio in `VSINSTALLDIR` if the prompt is for
@@ -188,9 +194,10 @@
 //! for any additional variables it may use.
 //!
 //! `CC`, `CXX`, `AR`, `RANLIB`, `NVCC`, `CC_MASM_ASM`, `CXXSTDLIB`,
-//! `CXXSTDLIB_STATIC` and the flags variables `CFLAGS`, `CPPFLAGS`, `CXXFLAGS`,
-//! `ARFLAGS` and `RANLIBFLAGS` can also be supplied with certain prefixes and
-//! suffixes, in the following prioritized order:
+//! `CXXSTDLIB_STATIC`, `CC_BUNDLED_LIBC_HEADERS`, `CC_GLIBC_VERSION` and the
+//! flags variables `CFLAGS`, `CPPFLAGS`, `CXXFLAGS`, `ARFLAGS` and
+//! `RANLIBFLAGS` can also be supplied with certain prefixes and suffixes, in
+//! the following prioritized order:
 //!
 //!   1. `<var>_<target>` - for example, `CC_x86_64-unknown-linux-gnu` or `CC_thumbv8m.main-none-eabi`
 //!   2. `<var>_<target_with_underscores>` - for example, `CC_x86_64_unknown_linux_gnu` or `CC_thumbv8m_main_none_eabi` (both dashes and periods are replaced)
@@ -262,6 +269,34 @@
 //! will limit it to the number of cpus on the machine. If you are using cargo,
 //! use `-jN` option of `build`, `test` and `run` commands as `$NUM_JOBS`
 //! is supplied by cargo.
+//!
+//! ## Bundled libc headers
+//!
+//! With the `bundled-libc-headers` feature, Clang needs no sysroot to compile
+//! C code for Linux, WASI and `*-windows-gnu` targets, the way `zig cc`
+//! cross compiles: `cc` brings the headers of musl, glibc, the Linux kernel,
+//! wasi-libc and mingw-w64 from the [`cc-libc-headers`] crate, whose documentation says what they cover and
+//! what linking still needs.
+//!
+//! ```toml
+//! [build-dependencies]
+//! cc = { version = "1.0", features = ["bundled-libc-headers"] }
+//! ```
+//!
+//! `cc` uses them with Clang when cross compiling to these targets, unless
+//! the target has its own sysroot in `WASI_SYSROOT`, and then uses `clang` if
+//! no cross compiler with the target's prefix, such as
+//! `aarch64-linux-musl-gcc`, is installed. `CC_BUNDLED_LIBC_HEADERS` turns
+//! the headers on or off, and is the only way to turn them on for GCC, which
+//! normally comes with its target's headers. `zig cc` always keeps its own.
+//! Turned on when compiling for the host, the headers replace the system's
+//! libc headers, and the system's other headers stay after them. On glibc
+//! targets, the code gets the API of glibc 2.17, the oldest glibc Rust
+//! supports, or the first release with the architecture; `CC_GLIBC_VERSION`
+//! raises it. That only picks the API: which glibc the program needs to run
+//! is up to the `libc.so` it links with.
+//!
+//! [`cc-libc-headers`]: https://docs.rs/cc-libc-headers
 //!
 //! # Compile-time Requirements
 //!
@@ -3314,6 +3349,11 @@ impl Build {
                         target.llvm_target(self.get_raw_target()?, version.as_deref());
                     cmd.push_cc_arg(format!("--target={clang_target}").into());
                 }
+
+                #[cfg(feature = "bundled-libc-headers")]
+                for arg in self.bundled_libc_headers_args(cmd, target)? {
+                    cmd.push_cc_arg(arg);
+                }
             }
             ToolFamily::Msvc { clang_cl } => {
                 // This is an undocumented flag from MSVC but helps with making
@@ -3481,6 +3521,11 @@ impl Build {
                     } else {
                         cmd.push_arg_str("-mcmodel=medany");
                     }
+                }
+
+                #[cfg(feature = "bundled-libc-headers")]
+                for arg in self.bundled_libc_headers_args(cmd, target)? {
+                    cmd.push_cc_arg(arg);
                 }
             }
         }
@@ -4431,13 +4476,12 @@ impl Build {
                     if self.cpp { "q++" } else { "qcc" }.into()
                 } else if self.get_is_cross_compile()? {
                     let prefix = self.prefix_for_target(raw_target);
-                    match prefix {
-                        Some(prefix) => {
-                            let cc = if target.abi == "llvm" { clang } else { gnu };
-                            format!("{prefix}-{cc}").into()
-                        }
-                        None => default.into(),
-                    }
+                    let compiler = prefix.map(|prefix| {
+                        let cc = if target.abi == "llvm" { clang } else { gnu };
+                        format!("{prefix}-{cc}").into()
+                    });
+                    self.cross_compiler_or_clang(compiler, &target, clang)?
+                        .unwrap_or_else(|| default.into())
                 } else {
                     default.into()
                 };
@@ -4572,6 +4616,39 @@ impl Build {
         }
 
         Ok(tool)
+    }
+
+    /// `compiler`, the cross compiler for `target` with the target's prefix,
+    /// or `clang` if the bundled libc headers let Clang compile for `target`
+    /// on its own and there is no such cross compiler: when `target` has no
+    /// known prefix, the default `cc` would only compile for the host.
+    ///
+    /// `None` means the default compiler.
+    fn cross_compiler_or_clang(
+        &self,
+        compiler: Option<PathBuf>,
+        target: &TargetInfo<'_>,
+        clang: &str,
+    ) -> Result<Option<PathBuf>, Error> {
+        #[cfg(feature = "bundled-libc-headers")]
+        {
+            // Search the `PATH` the compiler will run with, which
+            // `Build::env` can set.
+            let path = self.get_env_overridable("PATH").map(|path| &**path);
+            if compiler
+                .as_ref()
+                .map_or(true, |compiler| self.which(compiler, path).is_none())
+                && self
+                    .bundled_libc_headers(target, cc_libc_headers::Compiler::Clang)?
+                    .is_some()
+                && self.which(Path::new(clang), path).is_some()
+            {
+                return Ok(Some(clang.into()));
+            }
+        }
+        #[cfg(not(feature = "bundled-libc-headers"))]
+        let _ = (target, clang);
+        Ok(compiler)
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
@@ -5812,6 +5889,99 @@ impl Build {
             .insert(sdk, version.clone());
 
         version
+    }
+
+    /// The bundled headers of `target`, if `cc` should compile with them
+    /// instead of the target's own sysroot when the compiler is `compiler`:
+    /// `CC_BUNDLED_LIBC_HEADERS` decides if set, and
+    /// `cc_libc_headers::use_by_default` otherwise.
+    #[cfg(feature = "bundled-libc-headers")]
+    fn bundled_libc_headers(
+        &self,
+        target: &TargetInfo<'_>,
+        compiler: cc_libc_headers::Compiler,
+    ) -> Result<Option<cc_libc_headers::Headers>, Error> {
+        let Some(headers) = cc_libc_headers::Headers::find(
+            self.get_raw_target()?,
+            target.arch,
+            target.os,
+            target.env,
+            target.abi,
+        ) else {
+            return Ok(None);
+        };
+        let used = if let Ok(value) = self.getenv_with_target_prefixes("CC_BUNDLED_LIBC_HEADERS") {
+            env_value_is_true(value)
+        } else {
+            cc_libc_headers::use_by_default(
+                compiler,
+                self.get_is_cross_compile()?,
+                target.os == "wasi" && self.wasi_sysroot().is_ok(),
+            )
+        };
+        Ok(used.then_some(headers))
+    }
+
+    /// The arguments that make Clang or GCC `cmd` use the bundled libc
+    /// headers, see [`Build::bundled_libc_headers`].
+    #[cfg(feature = "bundled-libc-headers")]
+    fn bundled_libc_headers_args(
+        &self,
+        cmd: &Tool,
+        target: &TargetInfo<'_>,
+    ) -> Result<Vec<OsString>, Error> {
+        // nvcc takes the host compiler's family, but runs that compiler with
+        // its own include directories, so leave it alone.
+        if cmd.cuda {
+            return Ok(Vec::new());
+        }
+        let compiler = match cmd.family {
+            // `zig cc` brings its own copy of these headers.
+            ToolFamily::Clang { zig_cc: false } => cc_libc_headers::Compiler::Clang,
+            ToolFamily::Gnu => cc_libc_headers::Compiler::Gcc,
+            _ => return Ok(Vec::new()),
+        };
+        let Some(mut headers) = self.bundled_libc_headers(target, compiler)? else {
+            return Ok(Vec::new());
+        };
+        let glibc_version = self
+            .getenv_with_target_prefixes("CC_GLIBC_VERSION")
+            .ok()
+            .map(|version| &**version);
+        // The compiler as the build runs it, in case the headers need to ask
+        // it for its include directories.
+        let mut probe = Command::new(&cmd.path);
+        for arg in &cmd.args {
+            if arg
+                .to_str()
+                .map_or(false, |arg| arg.starts_with("--target="))
+            {
+                probe.arg(arg);
+            }
+        }
+        probe.set_include_dirs_env(&self.env);
+        match headers.compiler_args(
+            compiler,
+            glibc_version,
+            !self.get_is_cross_compile()?,
+            &mut probe,
+        ) {
+            Ok(args) => Ok(args),
+            Err(cc_libc_headers::Error::GlibcVersion) => Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "CC_GLIBC_VERSION should be a glibc version such as 2.28, found {}",
+                    Path::new(glibc_version.unwrap_or_default()).display()
+                ),
+            )),
+            Err(err) => {
+                self.cargo_output.print_warning(&format_args!(
+                    "Not using the bundled libc headers with {}: {err}",
+                    cmd.path.display()
+                ));
+                Ok(Vec::new())
+            }
+        }
     }
 
     fn wasm_musl_sysroot(&self) -> Result<&Arc<OsStr>, Error> {
