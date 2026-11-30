@@ -3378,8 +3378,8 @@ fn message_logger() {
 }
 
 /// With `cpp_link_stdlib_static`, the C++ stdlib is emitted with `-bundle` once
-/// per `Build`, `wasm32`, `pauthtest` and Apple keep a plain `static=`, and a
-/// stdlib value that already names a link kind is emitted unchanged.
+/// per build script, `wasm32`, `pauthtest` and Apple keep a plain `static=`, and
+/// a stdlib value that already names a link kind is emitted unchanged.
 ///
 /// This test runs the builds in a subprocess so we
 /// can capture and assert on the emitted cargo metadata.
@@ -3462,15 +3462,10 @@ fn cpp_link_stdlib_static_metadata() {
             "static=baz"
         ]
     );
-    // The state is per `Build`, not global.
+    // So do separate `Build`s: rustc gets the lines of the whole build script.
     assert_eq!(
         link_lib_lines("two-builds", &[]),
-        [
-            "static=foo",
-            "static:-bundle=stdc++",
-            "static=bar",
-            "static:-bundle=stdc++"
-        ]
+        ["static=foo", "static:-bundle=stdc++", "static=bar"]
     );
     // A compile that emits no metadata doesn't use up the one emission.
     assert_eq!(
@@ -3499,7 +3494,8 @@ fn cpp_link_stdlib_static_metadata() {
         link_lib_lines("x86_64-apple-darwin", &[]),
         ["static=foo", "static=c++", "static=bar", "static=c++"]
     );
-    // A value that already names a link kind is emitted unchanged, once per `Build`.
+    // A value that already names a link kind is emitted unchanged, once per
+    // build script.
     assert_eq!(
         link_lib_lines("one-build", &[("CXXSTDLIB", "static:-bundle=c++")]),
         [
@@ -3595,7 +3591,7 @@ fn cxxstdlib_static_env_metadata() {
             dynamic
         );
     }
-    // Set, the crate's stdlib is linked statically, once per `Build`.
+    // Set, the crate's stdlib is linked statically, once per build script.
     let static_once = ["static=foo", "static:-bundle=stdc++", "static=bar"];
     for (key, value) in [
         ("CXXSTDLIB_STATIC", "1"),
