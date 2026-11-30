@@ -97,6 +97,10 @@
 //!   `-nologo`, even when it is named `ar`. So set it to a tool that takes
 //!   them, such as `lib.exe` or `llvm-lib`. Only an archiver whose file name
 //!   contains `llvm-ar` gets `ar` style arguments there.
+//!   When it is not set and the compiler is clang, cc uses the `llvm-ar` that
+//!   comes with clang, if there is one. When the archiver cc would pick can't
+//!   be found, cc uses the `llvm-ar` of rustup's `llvm-tools` component for
+//!   the `rustc` Cargo builds with (`RUSTC`), if that is installed.
 //! * `ARFLAGS` - a series of space separated flags passed to the archiver,
 //!   before those from [`Build::ar_flag`].
 //! * `RANLIB` and `RANLIBFLAGS` - the `ranlib` executable and its flags that
@@ -3887,7 +3891,7 @@ impl Build {
         let path = self.get_env_overridable("PATH").map(|path| &**path);
         if matches!(target.arch, "x86" | "x86_64") && self.which(Path::new(tool), path).is_none() {
             let llvm_ml = self
-                .find_llvm_tool_next_to_clang_cl(compiler, "llvm-ml")
+                .find_llvm_tool_next_to_clang(compiler, "llvm-ml")
                 .or_else(|| self.which(Path::new("llvm-ml"), path));
             if let Some(llvm_ml) = llvm_ml {
                 return self.msvc_macro_assembler_tool(llvm_ml);
@@ -4907,20 +4911,28 @@ impl Build {
                         name = format!("em{tool}").into();
                         Some(self.cmd(&name))
                     }
-                } else if target.arch == "wasm32" || target.arch == "wasm64" {
-                    // Formally speaking one should be able to use this approach,
-                    // parsing -print-search-dirs output, to cover all clang targets,
-                    // including Android SDKs and other cross-compilation scenarios...
-                    // And even extend it to gcc targets by searching for "ar" instead
-                    // of "llvm-ar"...
+                } else if target.env != "msvc" && !matches!(target.os, "vxworks" | "nto" | "qnx") {
+                    // The LLVM archiver that comes with clang matches the objects
+                    // it writes, including the LLVM bitcode of `-flto`, which
+                    // other archivers can't index, and it is there when clang
+                    // cross-compiles, for example to wasm or with an Android NDK,
+                    // where no `ar` for the target is. MSVC targets look for
+                    // `llvm-lib` below, and VxWorks and QNX have archivers of
+                    // their own.
                     let compiler = self.get_base_compiler().ok()?;
-                    if compiler.is_like_clang() {
-                        name = format!("llvm-{tool}").into();
-                        self.search_programs(&compiler.path, &name, &self.cargo_output)
-                            .map(|name| self.cmd(name))
-                    } else {
-                        None
+                    if !compiler.is_like_clang() {
+                        return None;
                     }
+                    let llvm_tool = format!("llvm-{tool}");
+                    // Where clang has none, `ar` doesn't know wasm objects, so
+                    // one from `PATH` is still better.
+                    let path = if target.arch == "wasm32" || target.arch == "wasm64" {
+                        self.find_llvm_tool_next_to_clang_or_on_path(&compiler, &llvm_tool)
+                    } else {
+                        self.find_llvm_tool_next_to_clang(&compiler, &llvm_tool)
+                    }?;
+                    name.clone_from(&path);
+                    Some(self.cmd(path))
                 } else {
                     None
                 }
@@ -4929,7 +4941,7 @@ impl Build {
         let tool = match tool_opt {
             Some(t) => t,
             None => {
-                if target.os == "android" {
+                let cmd = if target.os == "android" {
                     name = format!("llvm-{tool}").into();
                     // This probe decides which archiver the build uses, so it has
                     // to run in the environment the build was configured with: a
@@ -4955,7 +4967,7 @@ impl Build {
                     let compiler = self.get_base_compiler()?;
 
                     let mut cmd = if let Some(lib) =
-                        self.find_llvm_tool_next_to_clang_cl(&compiler, "llvm-lib")
+                        self.find_llvm_tool_next_to_clang_or_on_path(&compiler, "llvm-lib")
                     {
                         name = lib;
                         self.cmd(&name)
@@ -5038,11 +5050,54 @@ impl Build {
                 } else {
                     name = tool.into();
                     self.cmd(&name)
-                }
+                };
+                self.unless_missing_rustc_llvm_tool(cmd, &mut name, &target, tool)
             }
         };
 
         Ok((tool, name, any_args))
+    }
+
+    /// `cmd`, the archiver or ranlib `tool` cc picked by default, if it can be
+    /// found, and otherwise the LLVM one that comes with Rust, if rustup's
+    /// `llvm-tools` component is installed, so that a missing `ar` doesn't
+    /// fail the build. MSVC targets take `llvm-lib`, or else `llvm-ar`, which
+    /// [`Build::assemble_progressive`] knows to give the arguments of `ar`.
+    fn unless_missing_rustc_llvm_tool(
+        &self,
+        cmd: Command,
+        name: &mut PathBuf,
+        target: &TargetInfo<'_>,
+        tool: &str,
+    ) -> Command {
+        // The `PATH` the tool will run with.
+        let path = self.get_env_overridable("PATH").map(|path| &**path);
+        if self.which(Path::new(cmd.get_program()), path).is_some() {
+            return cmd;
+        }
+        let llvm_tool = format!("llvm-{tool}");
+        let llvm_tool = [llvm_tool.as_str()];
+        let arm64ec = target.full_arch == "arm64ec";
+        let candidates: &[&str] = if target.env != "msvc" {
+            &llvm_tool
+        } else if arm64ec {
+            // `llvm-ar` takes no `/machine:arm64ec`, which these objects need.
+            &["llvm-lib"]
+        } else {
+            &["llvm-lib", "llvm-ar"]
+        };
+        for candidate in candidates {
+            if let Some(found) = self.find_rustc_llvm_tool(candidate) {
+                let mut cmd = self.cmd(&found);
+                // As for the `llvm-lib` cc finds itself.
+                if arm64ec {
+                    cmd.arg("/machine:arm64ec");
+                }
+                *name = found;
+                return cmd;
+            }
+        }
+        cmd
     }
 
     /// The GNU toolchain prefix of the targets that have one, sorted by target,
@@ -5877,25 +5932,57 @@ impl Build {
         let search_dirs = core::str::from_utf8(&search_dirs).ok()?;
         for dirs in search_dirs.split(['\r', '\n']) {
             if let Some(path) = dirs.strip_prefix("programs: =") {
-                return self.which(prog, Some(OsStr::new(path)));
+                return env::split_paths(path).find_map(|dir| check_exe(dir.join(prog)));
             }
         }
         None
     }
 
     /// Find the LLVM tool `tool`, such as `llvm-lib`, that comes with
-    /// `compiler` if it is clang-cl: on its program search path, or next to it.
-    fn find_llvm_tool_next_to_clang_cl(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
-        if !compiler.is_like_clang_cl() {
+    /// `compiler` if it is clang or clang-cl: next to the binary it links to,
+    /// on its program search path, or next to it.
+    fn find_llvm_tool_next_to_clang(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
+        if !compiler.is_like_clang() && !compiler.is_like_clang_cl() {
             return None;
         }
-        self.search_programs(&compiler.path, Path::new(tool), &self.cargo_output)
+        let tool = Path::new(tool);
+        // The `PATH` the compiler runs with.
+        let path = self.get_env_overridable("PATH").map(|path| &**path);
+        let clang = self.which(&compiler.path, path);
+        // Distributions link `/usr/bin/clang-18` to `/usr/lib/llvm-18/bin/clang`
+        // and put `/usr/bin`, whose `llvm-ar` can belong to another LLVM, first
+        // on its program search path. The tool of the same LLVM reads the
+        // bitcode of `-flto`.
+        let next_to = |clang: &Path| check_exe(clang.parent()?.join(tool));
+        clang
+            .as_deref()
+            .and_then(|clang| fs::canonicalize(clang).ok())
+            .and_then(|clang| next_to(&clang))
+            .or_else(|| self.search_programs(&compiler.path, tool, &self.cargo_output))
+            .or_else(|| next_to(clang.as_deref()?))
+    }
+
+    /// [`Build::find_llvm_tool_next_to_clang`], or else `tool` on `PATH`.
+    fn find_llvm_tool_next_to_clang_or_on_path(
+        &self,
+        compiler: &Tool,
+        tool: &str,
+    ) -> Option<PathBuf> {
+        if !compiler.is_like_clang() && !compiler.is_like_clang_cl() {
+            return None;
+        }
+        self.find_llvm_tool_next_to_clang(compiler, tool)
             .or_else(|| {
-                let mut path = self.which(&compiler.path, None)?;
-                path.pop();
-                path.push(tool);
-                self.which(&path, None)
+                let path = self.get_env_overridable("PATH").map(|path| &**path);
+                self.which(Path::new(tool), path)
             })
+    }
+
+    /// Find the LLVM tool `tool`, such as `llvm-ar`, that comes with Rust: in
+    /// the sysroot of the `rustc` Cargo builds with, where rustup's
+    /// `llvm-tools` component installs it.
+    fn find_rustc_llvm_tool(&self, tool: &str) -> Option<PathBuf> {
+        check_exe(self.env.inherited().rustc_tools_dir()?.join(tool))
     }
 
     fn find_msvc_tools_find(&self, target: &TargetInfo<'_>, tool: &str) -> Option<Command> {
