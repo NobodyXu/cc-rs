@@ -1,0 +1,79 @@
+name: Update bundled libc headers
+
+on:
+  workflow_dispatch: # Allow running on-demand
+  schedule:
+    - cron: '0 3 * * 4'
+  push:
+    branches:
+      - 'main'
+    paths:
+      - 'dev-tools/gen-libc-headers/**'
+
+permissions: {}
+
+jobs:
+  update:
+    if: github.repository_owner == 'rust-lang'
+    name: Update bundled libc headers & Open Pull Request if necessary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required by `git push`.
+      pull-requests: write # Required by `gh pr create` to create a PR.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+
+      - name: Generate branch name
+        run: |
+          git checkout -b update-libc-headers-${GITHUB_RUN_ID}
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+          toolchain: stable
+
+      - name: Install tools
+        # Linux's `make headers` builds a few host tools, and wasi-libc's headers
+        # need CMake, Ninja and a Clang that targets WebAssembly.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang cmake lld ninja-build
+
+      - name: Update headers to the newest releases
+        run: cargo run -p gen-libc-headers -- --latest
+
+      - name: Detect changes
+        id: changes
+        run:
+          # A source can move to a new commit that changes none of the headers,
+          # which only changes its SOURCES.txt, and isn't worth a pull request.
+          echo "count=$(git status --porcelain=v1 -- cc-libc-headers ':!cc-libc-headers/*/SOURCES.txt' | wc -l)" >> $GITHUB_OUTPUT
+
+      - name: Commit and push changes
+        # Only push if changes exist
+        if: steps.changes.outputs.count > 0
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add -A cc-libc-headers
+          git commit -m "Update bundled libc headers"
+          git push origin HEAD
+
+      - name: Open pull request if needed
+        if: steps.changes.outputs.count > 0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo 'Automatically regenerated in CI with `cargo run -p gen-libc-headers -- --latest`.'
+            echo
+            echo '```diff'
+            git diff HEAD~1 -- 'cc-libc-headers/*/SOURCES.txt'
+            echo '```'
+            echo
+            echo 'Before merging, check that Rust links the same musl and wasi-libc (wasi-sdk) releases: headers newer than the libc that is linked can declare functions it lacks.'
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --base main --title "Update bundled libc headers" --body-file "$RUNNER_TEMP/body.md" --head $(git branch --show-current)

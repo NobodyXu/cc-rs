@@ -16,15 +16,23 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 # The binary target is only used by tests.
-exclude = ["/.github", "src/bin", "tests"]
+exclude = ["/.github", "/cc-libc-headers", "src/bin", "tests"]
 
 [package.metadata.docs.rs]
 all-features = true
 
 [workspace]
 members = [
+    "cc-libc-headers",
+    "cc-libc-headers/glibc",
+    "cc-libc-headers/linux",
+    "cc-libc-headers/mingw",
+    "cc-libc-headers/mingw-idl",
+    "cc-libc-headers/musl",
+    "cc-libc-headers/wasi",
     "dev-tools/cc-bench",
     "dev-tools/cc-test",
+    "dev-tools/gen-libc-headers",
     "dev-tools/gen-target-info",
     "dev-tools/gen-windows-sys-binding",
     "dev-tools/sanitizer-test",
@@ -53,6 +61,7 @@ missing_docs = "warn"
 unexpected_cfgs = { level = "allow", check-cfg = ["cfg(disable_clang_cl_tests)"] }
 
 [dependencies]
+cc-libc-headers = { path = "cc-libc-headers", version = "0.1.0", optional = true }
 find-msvc-tools = { path = "find-msvc-tools", version = "0.1.17" }
 jobserver = { version = "0.1.32", default-features = false, optional = true }
 shlex = "2.0.1"
@@ -66,6 +75,10 @@ tempfile = "3.0.4"
 libc = { version = "0.2.168", default-features = false, optional = true }
 
 [features]
+# Bundle musl, glibc, Linux and wasi-libc headers, so that Clang can cross
+# compile to Linux and WASI targets without a target sysroot, like `zig cc`.
+# See "Bundled libc headers" in the crate documentation.
+bundled-libc-headers = ["dep:cc-libc-headers"]
 # Collect the compile commands into a `compile_commands.json`, see the
 # `compile_commands` module.
 compile-commands = []
