@@ -619,6 +619,7 @@ fn push_if_new(emitted: &Mutex<Vec<Box<str>>>, value: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Build {
     include_directories: Vec<Arc<Path>>,
+    external_include_directories: Vec<Arc<Path>>,
     definitions: Vec<(Arc<str>, Option<Arc<str>>)>,
     objects: Vec<Arc<Path>>,
     flags: Vec<BuildFlag>,
@@ -772,6 +773,7 @@ impl Build {
     pub fn new() -> Build {
         Build {
             include_directories: Vec::new(),
+            external_include_directories: Vec::new(),
             definitions: Vec::new(),
             objects: Vec::new(),
             flags: Vec::new(),
@@ -838,6 +840,30 @@ impl Build {
     /// ```
     pub fn include<P: AsRef<Path>>(&mut self, dir: P) -> &mut Build {
         self.include_directories.push(dir.as_ref().into());
+        self
+    }
+
+    /// Add a directory containing external headers, suppressing their warnings
+    /// where supported by the compiler.
+    ///
+    /// This uses `-isystem` with GCC, Clang, and CUDA, and `-imsvc` with clang-cl.
+    /// With MSVC it uses `/external:I` and `/external:W0` when the compiler
+    /// supports `/external:W0` without `/experimental:external` (Visual Studio
+    /// 2019 version 16.10 or later). Older MSVC versions fall back to a normal
+    /// include directory, without suppressing warnings.
+    ///
+    /// Compiler options such as `-Wsystem-headers` can enable warnings in these
+    /// headers again. This does not suppress all possible diagnostics.
+    /// MSVC assembly files use a normal include directory.
+    ///
+    /// ```no_run
+    /// cc::Build::new()
+    ///     .file("src/foo.c")
+    ///     .include_external("vendor/include")
+    ///     .compile("foo");
+    /// ```
+    pub fn include_external<P: AsRef<Path>>(&mut self, dir: P) -> &mut Build {
+        self.external_include_directories.push(dir.as_ref().into());
         self
     }
 
@@ -3059,6 +3085,34 @@ impl Build {
             cmd.push_arg_str("-I");
             cmd.args.push(directory.as_os_str().into());
         }
+        if !self.external_include_directories.is_empty() {
+            let include_flag = if cmd.cuda {
+                "-isystem"
+            } else if cmd.is_like_clang_cl() {
+                "-imsvc"
+            } else if cmd.is_like_msvc() {
+                if self
+                    .is_flag_supported_inner(
+                        OsStr::new("-external:W0"),
+                        &cmd,
+                        &target,
+                        &mut flag_support_key,
+                    )
+                    .unwrap_or(false)
+                {
+                    cmd.push_arg_str("-external:W0");
+                    "-external:I"
+                } else {
+                    "-I"
+                }
+            } else {
+                "-isystem"
+            };
+            for directory in &self.external_include_directories {
+                cmd.push_arg_str(include_flag);
+                cmd.args.push(directory.as_os_str().into());
+            }
+        }
         if self.warnings_into_errors {
             let warnings_to_errors_flag = cmd.family.warnings_to_errors_flag().into();
             cmd.push_cc_arg(warnings_to_errors_flag);
@@ -4011,7 +4065,11 @@ impl Build {
         }
         cmd.args.extend(args.into_iter().map(OsString::from));
         cmd.push_arg_str("-nologo"); // undocumented, yet working with armasm[64]
-        for directory in self.include_directories.iter() {
+        for directory in self
+            .include_directories
+            .iter()
+            .chain(&self.external_include_directories)
+        {
             cmd.push_arg_str("-I");
             cmd.args.push(directory.as_os_str().into());
         }
@@ -4595,26 +4653,26 @@ impl Build {
             })
             .or_else(|| {
                 if target.os == "emscripten" {
-                    let tool = if self.cpp { "em++" } else { "emcc" };
-                    // Windows uses bat file so we have to be a bit more specific
-                    if cfg!(windows) {
-                        let mut t = Tool::with_family(
-                            PathBuf::from("cmd"),
-                            ToolFamily::Clang { zig_cc: false },
-                            self.env.inherited().clone(),
-                        );
-                        t.push_arg_str("/c");
-                        t.args.push(format!("{tool}.bat").into());
-                        Some(t)
-                    } else {
-                        Some(Tool::new(
-                            PathBuf::from(tool),
+                    let (program, bat) = self.em_which(if self.cpp { "em++" } else { "emcc" });
+                    Some(match bat {
+                        Some(bat) => {
+                            let mut t = Tool::with_family(
+                                program,
+                                ToolFamily::Clang { zig_cc: false },
+                                self.env.inherited().clone(),
+                            );
+                            t.push_arg_str("/c");
+                            t.args.push(bat.into());
+                            t
+                        }
+                        None => Tool::new(
+                            program,
                             &self.env,
                             &self.build_cache.cached_compiler_family,
                             &self.cargo_output,
                             out_dir,
-                        ))
-                    }
+                        ),
+                    })
                 } else {
                     None
                 }
@@ -5172,16 +5230,16 @@ impl Build {
             })
             .or_else(|| {
                 if target.os == "emscripten" {
-                    // Windows use bat files so we have to be a bit more specific
-                    if cfg!(windows) {
-                        let mut cmd = self.cmd("cmd");
-                        name = format!("em{tool}.bat").into();
-                        cmd.arg("/c").arg(&name);
-                        Some(cmd)
-                    } else {
-                        name = format!("em{tool}").into();
-                        Some(self.cmd(&name))
-                    }
+                    let (program, bat) = self.em_which(&format!("em{tool}"));
+                    let mut cmd = self.cmd(&program);
+                    name = match bat {
+                        Some(bat) => {
+                            cmd.arg("/c").arg(&bat);
+                            bat.into()
+                        }
+                        None => program,
+                    };
+                    Some(cmd)
                 } else if target.arch == "wasm32" || target.arch == "wasm64" {
                     // Formally speaking one should be able to use this approach,
                     // parsing -print-search-dirs output, to cover all clang targets,
@@ -6229,6 +6287,19 @@ impl Build {
             .iter()
             .filter(|file| file.extension() == Some(OsStr::new("cu")))
             .count()
+    }
+
+    /// The program that runs Emscripten's `tool`, such as `emcc`, and the
+    /// batch file it runs, if any. On Windows, newer Emscripten releases
+    /// have executables, and older ones batch files, which `cmd /c` runs.
+    fn em_which(&self, tool: &str) -> (PathBuf, Option<String>) {
+        if !cfg!(windows) {
+            return (PathBuf::from(tool), None);
+        }
+        match self.which(Path::new(&format!("{tool}.exe")), None) {
+            Some(exe) => (exe, None),
+            None => (PathBuf::from("cmd"), Some(format!("{tool}.bat"))),
+        }
     }
 
     fn which(&self, tool: &Path, path_entries: Option<&OsStr>) -> Option<PathBuf> {

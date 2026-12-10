@@ -30,6 +30,7 @@ members = [
     "cc-libc-headers/mingw-idl",
     "cc-libc-headers/musl",
     "cc-libc-headers/wasi",
+    "dev-tools/cc-bench",
     "dev-tools/cc-test",
     "dev-tools/gen-libc-headers",
     "dev-tools/gen-target-info",
