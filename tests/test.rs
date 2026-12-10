@@ -1405,9 +1405,8 @@ mod msvc_masm_fallback {
             execution.must_have("-m64");
             assert_eq!(execution.program, llvm_bin.join("llvm-ml"));
         }
-        // One lookup serves both files.
-        test.cmd_for_source("--print-search-dirs")
-            .must_run("clang-cl");
+        // `llvm-ml` is next to the binary `clang-cl` is, so cc finds it there
+        // without running `clang-cl --print-search-dirs`.
     }
 
     #[test]
@@ -1475,6 +1474,188 @@ mod msvc_masm_fallback {
         let archive = test.cmd_for_source(out);
         assert_eq!(archive.program, llvm_bin.join("llvm-lib"));
         archive.must_have("/machine:arm64ec");
+    }
+}
+
+/// The LLVM tools that come with Rust, in the sysroot of a stand-in `RUSTC`.
+// A Windows host with Visual Studio finds `lib.exe` there, and the shims in
+// `PATH`-only folders here have no `.exe` suffix.
+#[cfg(not(windows))]
+mod rustc_llvm_tools {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::Test;
+
+    const HOST: &str = "x86_64-unknown-linux-gnu";
+
+    /// A build whose only `PATH` is the test folder, with `RUSTC` standing in
+    /// for a rustup toolchain that has the LLVM `tools` in its sysroot.
+    fn build(test: &mut Test, target: &str, tools: &[&str]) -> (cc::Build, PathBuf) {
+        let sysroot = test.td.path().join("sysroot");
+        let bin = sysroot.join("lib").join("rustlib").join(HOST).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in tools {
+            fs::copy(&test.gcc, bin.join(tool)).unwrap();
+        }
+        test.shim("rustc");
+        test.env.set("PATH", test.td.path());
+        test.env.set("RUSTC", test.td.path().join("rustc"));
+        test.env.set("HOST", HOST);
+        test.env.set("CC_SHIM_SYSROOT", &sysroot);
+
+        let mut cfg = cc::Build::new();
+        cfg.set_envs_snapshot(test.env.iter())
+            .target(target)
+            .host(HOST)
+            .opt_level(2)
+            .debug(false)
+            .out_dir(test.td.path())
+            .env("CC_SHIM_OUT_DIR", test.td.path());
+        (cfg, bin)
+    }
+
+    #[test]
+    fn llvm_ar_when_ar_is_missing() {
+        let mut test = Test::new();
+        test.shim("cc");
+        let (mut cfg, bin) = build(&mut test, HOST, &["llvm-ar"]);
+        cfg.file("foo.c").compile("foo");
+
+        let archive = test.cmd_for_source("cqD");
+        assert_eq!(archive.program, bin.join("llvm-ar"));
+        archive.must_have(test.td.path().join("libfoo.a"));
+    }
+
+    #[test]
+    fn ar_on_path_is_kept() {
+        let mut test = Test::gnu();
+        let (mut cfg, _bin) = build(&mut test, HOST, &["llvm-ar"]);
+        cfg.file("foo.c").compile("foo");
+
+        test.cmd_for_source("cqD").must_run("ar");
+    }
+
+    #[test]
+    fn no_llvm_tools() {
+        let mut test = Test::new();
+        test.shim("cc");
+        let (cfg, _bin) = build(&mut test, HOST, &[]);
+
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
+    }
+
+    #[test]
+    fn llvm_ranlib_only_if_there() {
+        {
+            let mut test = Test::new();
+            test.shim("cc");
+            let (cfg, _bin) = build(&mut test, HOST, &["llvm-ar"]);
+            assert_eq!(cfg.get_ranlib().get_program(), "ranlib");
+        }
+
+        let mut test = Test::new();
+        test.shim("cc");
+        let (cfg, bin) = build(&mut test, HOST, &["llvm-ar", "llvm-ranlib"]);
+        assert_eq!(cfg.get_ranlib().get_program(), bin.join("llvm-ranlib"));
+    }
+
+    #[test]
+    fn msvc_llvm_ar_when_lib_exe_is_missing() {
+        let mut test = Test::new();
+        test.shim("cl");
+        let (mut cfg, bin) = build(&mut test, "x86_64-pc-windows-msvc", &["llvm-ar"]);
+        cfg.compiler(test.td.path().join("cl"))
+            .file("foo.c")
+            .compile("foo");
+
+        // `llvm-ar` gets the arguments of `ar`, not those of `lib.exe`.
+        let archive = test.cmd_for_source("cqD");
+        assert_eq!(archive.program, bin.join("llvm-ar"));
+        archive.must_not_have("-nologo");
+    }
+
+    #[test]
+    fn msvc_prefers_llvm_lib() {
+        let mut test = Test::new();
+        test.shim("cl");
+        let (cfg, bin) = build(
+            &mut test,
+            "x86_64-pc-windows-msvc",
+            &["llvm-ar", "llvm-lib"],
+        );
+
+        assert_eq!(cfg.get_archiver().get_program(), bin.join("llvm-lib"));
+    }
+
+    #[test]
+    fn arm64ec_llvm_lib_gets_machine() {
+        let target = "arm64ec-pc-windows-msvc";
+        {
+            // `llvm-ar` can't be told the machine type, so it isn't used.
+            let mut test = Test::new();
+            test.shim("cl");
+            let (cfg, _bin) = build(&mut test, target, &["llvm-ar"]);
+            assert_eq!(cfg.get_archiver().get_program(), "lib.exe");
+        }
+
+        let mut test = Test::new();
+        test.shim("cl");
+        let (cfg, bin) = build(&mut test, target, &["llvm-ar", "llvm-lib"]);
+        let archiver = cfg.get_archiver();
+        assert_eq!(archiver.get_program(), bin.join("llvm-lib"));
+        let args: Vec<_> = archiver.get_args().collect();
+        assert_eq!(args, ["/machine:arm64ec"]);
+    }
+
+    /// Put clang and `llvm-ar` in a folder that is not on `PATH`, so that
+    /// `llvm-ar` can only be found through clang.
+    fn clang_with_llvm_ar(test: &Test, compiler: &str) -> PathBuf {
+        let llvm_bin = test.td.path().join("llvm").join("bin");
+        fs::create_dir_all(&llvm_bin).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join(compiler)).unwrap();
+        fs::copy(&test.gcc, llvm_bin.join("llvm-ar")).unwrap();
+        llvm_bin
+    }
+
+    #[test]
+    fn llvm_ar_next_to_clang_wins() {
+        let mut test = Test::gnu();
+        let llvm_bin = clang_with_llvm_ar(&test, "clang");
+        let (mut cfg, _bin) = build(&mut test, "aarch64-unknown-linux-gnu", &["llvm-ar"]);
+
+        cfg.compiler(llvm_bin.join("clang"));
+        assert_eq!(cfg.get_archiver().get_program(), llvm_bin.join("llvm-ar"));
+    }
+
+    /// As with `/usr/bin/clang-18` linking to `/usr/lib/llvm-18/bin/clang`,
+    /// where `/usr/bin/llvm-ar` can belong to another LLVM.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_ar_next_to_the_clang_it_links_to_wins() {
+        let mut test = Test::gnu();
+        let llvm_bin = clang_with_llvm_ar(&test, "clang");
+        let usr_bin = test.td.path().join("usr").join("bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        std::os::unix::fs::symlink(llvm_bin.join("clang"), usr_bin.join("clang-18")).unwrap();
+        fs::copy(&test.gcc, usr_bin.join("llvm-ar")).unwrap();
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(usr_bin.join("clang-18"));
+        assert_eq!(
+            cfg.get_archiver().get_program(),
+            fs::canonicalize(&llvm_bin).unwrap().join("llvm-ar")
+        );
+    }
+
+    #[test]
+    fn llvm_ar_next_to_gcc_is_ignored() {
+        let mut test = Test::gnu();
+        let llvm_bin = clang_with_llvm_ar(&test, "gcc");
+        let (mut cfg, _bin) = build(&mut test, HOST, &[]);
+
+        cfg.compiler(llvm_bin.join("gcc"));
+        assert_eq!(cfg.get_archiver().get_program(), "ar");
     }
 }
 
@@ -1789,9 +1970,8 @@ fn clang_android() {
     // we use "clang" and set the target correctly.
     #[cfg(windows)]
     {
-        let mut test = Test::new();
+        let test = Test::new();
         test.shim("clang").shim("llvm-ar");
-        test.collect_ar_detection_probes();
         test.gcc()
             .target(target)
             .host("x86_64-pc-windows-msvc")
@@ -1799,10 +1979,10 @@ fn clang_android() {
             .compile("foo");
         test.cmd(0).must_have("--target=arm-linux-androideabi");
 
-        // The NDK probe runs in the environment `Build::env` set up, so it
-        // finds the `llvm-ar` this test put on `PATH` rather than falling
-        // back to a target-prefixed name that is not there.
-        test.get_ar_detection_probes(0).must_have("--version");
+        // `clang` resolves through the `PATH` from `Build::env`, and the
+        // `llvm-ar` next to it is the archiver, rather than a target-prefixed
+        // name that is not there.
+        test.cmd_for_source("cqD").must_run("llvm-ar");
     }
 
     // On non-Windows, we do use the shims, so make sure that we use the shim
