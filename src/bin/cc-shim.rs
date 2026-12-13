@@ -38,6 +38,10 @@ const OUT_FILES: &str = "CC_SHIM_OUT_FILES";
 /// test can answer that probe without changing what the others see.
 const STDOUT: &str = "CC_SHIM_STDOUT";
 
+/// Test-only environment variable holding what to print when asked for
+/// `--print sysroot`, so that a test can stand the shim in for `RUSTC`.
+const SYSROOT: &str = "CC_SHIM_SYSROOT";
+
 /// Create the file this invocation should record its arguments in, if any.
 ///
 /// With the `parallel` feature several compile commands start at once and look
@@ -130,6 +134,13 @@ fn main() -> ExitCode {
         }
         eprintln!("{program}: the shim cannot preprocess");
         return ExitCode::FAILURE;
+    }
+
+    if args == ["--print", "sysroot"] {
+        if let Some(sysroot) = env::var_os(SYSROOT) {
+            println!("{}", sysroot.to_string_lossy());
+            return ExitCode::SUCCESS;
+        }
     }
 
     if program.starts_with("clang") {
