@@ -31,7 +31,8 @@ const OUT_DIR: &str = "CC_SHIM_OUT_DIR";
 const OUT_FILES: &str = "CC_SHIM_OUT_FILES";
 
 /// Test-only environment variable holding what to print when asked to
-/// preprocess with `-E`, instead of declining.
+/// preprocess with `-E`, instead of declining: to stderr with `-v`, as
+/// compilers print their include directories there, and to stdout otherwise.
 ///
 /// cc sets this on one class of its probing invocations, renamed from the
 /// dedicated `CC_SHIM_STDOUT_FOR_*` variable the same way as [`OUT_FILES`], so a
@@ -125,7 +126,12 @@ fn main() -> ExitCode {
     // one class of probe with `CC_SHIM_STDOUT`.
     if args.iter().any(|a| a.as_str() == "-E") {
         if let Some(stdout) = env::var_os(STDOUT) {
-            print!("{}", stdout.to_string_lossy());
+            // With `-v`, compilers print their include directories to stderr.
+            if args.iter().any(|a| a.as_str() == "-v") {
+                eprint!("{}", stdout.to_string_lossy());
+            } else {
+                print!("{}", stdout.to_string_lossy());
+            }
             return ExitCode::SUCCESS;
         }
         eprintln!("{program}: the shim cannot preprocess");

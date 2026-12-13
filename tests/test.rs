@@ -4308,6 +4308,9 @@ fn env_snapshot_reaches_flag_support_probe() {
 #[test]
 fn empty_cross_compile_falls_back_to_rustc_linker() {
     let mut test = Test::gnu();
+    // With `bundled-libc-headers`, a cross compiler that isn't on `PATH`
+    // gives way to `clang`.
+    test.shim("aarch64-linux-gnu-gcc");
     test.env.set("CROSS_COMPILE", "");
     test.env.set("RUSTC_LINKER", "aarch64-linux-gnu-gcc");
     let mut build = test.gcc();

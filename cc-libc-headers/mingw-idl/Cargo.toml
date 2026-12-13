@@ -1,0 +1,13 @@
+[package]
+name = "cc-libc-headers-mingw-idl"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The mingw-w64 headers generated from IDL, for cross compiling C code with `cc` and Clang."
+repository.workspace = true
+license = "(MIT OR Apache-2.0) AND ZPL-2.1 AND LGPL-2.1-or-later"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true

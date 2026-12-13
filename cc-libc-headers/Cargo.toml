@@ -1,0 +1,30 @@
+[package]
+name = "cc-libc-headers"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = """
+libc headers for cross compiling C code with Clang and no target sysroot: the
+directories and arguments a target needs, for build tools such as `cc`.
+"""
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+cc-libc-headers-glibc = { path = "glibc", version = "0.1.0", optional = true }
+cc-libc-headers-mingw = { path = "mingw", version = "0.1.0", optional = true }
+cc-libc-headers-musl = { path = "musl", version = "0.1.0", optional = true }
+cc-libc-headers-wasi = { path = "wasi", version = "0.1.0", optional = true }
+
+[features]
+default = ["glibc", "mingw", "musl", "wasi"]
+# The headers of each libc, with the Linux headers for glibc and musl.
+glibc = ["dep:cc-libc-headers-glibc"]
+mingw = ["dep:cc-libc-headers-mingw"]
+musl = ["dep:cc-libc-headers-musl"]
+wasi = ["dep:cc-libc-headers-wasi"]
+
+[lints]
+workspace = true
