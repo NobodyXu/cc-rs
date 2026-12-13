@@ -125,9 +125,8 @@ fn inherits_target_features() {
 }
 
 #[test]
-fn target_cpu_keeps_compiler_default() {
-    // The CPU is not passed on, but it tells cc-rs that rustc is not on the target's
-    // default, so the `-march=x86-64` pin for x86_64 Linux no longer applies.
+fn target_cpu_is_passed_as_march() {
+    // On x86_64 Linux, rustc's CPU becomes `-march` if the compiler takes it.
     let mut test = Test::gnu();
     test.env
         .set("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=x86-64-v3");
@@ -138,23 +137,47 @@ fn target_cpu_keeps_compiler_default() {
         .file("foo.c")
         .compile("foo");
     test.cmd(0)
-        .must_not_have("-march=x86-64")
-        .must_not_have("-march=x86-64-v3");
+        .must_have("-march=x86-64-v3")
+        .must_not_have("-march=x86-64");
 }
 
 #[test]
-fn default_target_cpu_still_pins_march() {
-    // `-Ctarget-cpu=x86-64` is the target's default CPU, so the pin still applies.
+fn unsupported_target_cpu_falls_back_to_baseline() {
+    // A CPU the compiler doesn't know, e.g. one newer than it, gives the
+    // target's default CPU rather than the compiler's.
     let mut test = Test::gnu();
     test.env
-        .set("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=x86-64");
+        .set("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=znver9");
     test.env.set("TARGET", "x86_64-unknown-linux-gnu");
+    test.env.set("CC_SHIM_FAIL_IF_ARG", "-march=znver9");
     test.gcc()
         .target("x86_64-unknown-linux-gnu")
         .host("x86_64-unknown-linux-gnu")
         .file("foo.c")
         .compile("foo");
-    test.cmd(0).must_have("-march=x86-64");
+    test.cmd(0)
+        .must_have("-march=x86-64")
+        .must_not_have("-march=znver9");
+}
+
+#[test]
+fn default_target_cpu_still_pins_march() {
+    // `x86-64` is the target's default CPU, and `generic` is LLVM's name for
+    // it, which GCC doesn't take for `-march`.
+    for cpu in ["x86-64", "generic"] {
+        let mut test = Test::gnu();
+        test.env
+            .set("CARGO_ENCODED_RUSTFLAGS", format!("-Ctarget-cpu={cpu}"));
+        test.env.set("TARGET", "x86_64-unknown-linux-gnu");
+        test.gcc()
+            .target("x86_64-unknown-linux-gnu")
+            .host("x86_64-unknown-linux-gnu")
+            .file("foo.c")
+            .compile("foo");
+        test.cmd(0)
+            .must_have("-march=x86-64")
+            .must_not_have("-march=generic");
+    }
 }
 
 #[test]
@@ -398,8 +421,9 @@ fn rustflags_are_not_inherited_for_another_target() {
         .must_run("cc")
         .must_not_have("-flto=thin")
         .must_not_have("-fno-omit-frame-pointer")
-        // The other target's `-Ctarget-cpu` doesn't lift the pin.
+        // The other target's `-Ctarget-cpu` is neither passed on nor lifts the pin.
         .must_have("-march=x86-64")
+        .must_not_have("-march=x86-64-v3")
         // The target's default DWARF version, not the other target's.
         .must_have("-gdwarf-4")
         .must_not_have("-gdwarf-5");

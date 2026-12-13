@@ -243,8 +243,8 @@ impl RustcCodegenFlags {
                 }
             }
             // https://doc.rust-lang.org/rustc/codegen-options/index.html#target-cpu
-            // Not passed on, since rustc and C compilers name CPUs differently (#268). It only
-            // tells cc-rs whether rustc is still on the target's default CPU.
+            // Not passed on here, since rustc and C compilers name CPUs differently (#268). Only
+            // x86_64 Linux uses it, as a `-march` that the compiler is first asked about.
             "-Ctarget-cpu" => self.target_cpu = flag_not_empty(value)?.map(Into::into),
             _ => {}
         }
