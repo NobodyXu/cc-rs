@@ -674,7 +674,7 @@ jobs:
           cache: false
           components: rustfmt
           toolchain: stable
-      - uses: tombi-toml/setup-tombi@7417bd6e820cf0d4f89d77b48d13ba5d060435bf # v1.11.3
+      - uses: tombi-toml/setup-tombi@8db5783a902890d78c51007afcc16036e02c9f76 # v1.11.4
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check Rust formatting
         run: cargo fmt -- --check
@@ -693,6 +693,18 @@ jobs:
         with:
           release-type: minor
 
+  check-windows-sys-bindings:
+    uses: $/.github/workflows/regenerate-windows-sys.yml
+    # A called workflow's jobs may not ask for more permissions than the
+    # caller grants, even when skipped. In check-only mode nothing is pushed
+    # and credentials are not persisted; PRs from forks get a read-only
+    # token regardless.
+    permissions:
+      contents: write # Declared by the called job (`git push`); unused in check-only mode.
+      pull-requests: write # Declared by the called job (`gh pr create`); unused in check-only mode.
+    with:
+      check-only: true
+
   # Dummy job to have a stable name for the "all tests pass" requirement
   tests-pass:
     name: Tests pass
@@ -708,6 +720,7 @@ jobs:
       - clippy
       - check-format
       - semver-checks
+      - check-windows-sys-bindings
     if: always() # always run even if dependencies fail
     runs-on: ubuntu-latest
     steps:
