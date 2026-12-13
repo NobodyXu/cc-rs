@@ -546,12 +546,16 @@ struct BuildCache {
     apple_versions_cache: RwLock<VecMap<&'static str, Arc<str>>>,
     cached_compiler_family: RwLock<CompilerFamilyLookupCache>,
     cached_uses_libcxx: RwLock<CppStdlibLookupCache>,
-    emitted_cpp_link_stdlibs: Mutex<Vec<Box<str>>>,
     /// The variables `cargo:rerun-if-env-changed` was printed for.
     emitted_rerun_if_env_changed: Mutex<Vec<Box<str>>>,
     known_flag_support_status_cache: RwLock<VecMap<CompilerFlag, VecMap<Box<OsStr>, bool>>>,
     warned_about_msvc_linker_flags: AtomicBool,
 }
+
+/// The C++ stdlibs emitted with link modifiers, see
+/// [`Build::cpp_link_stdlib_static`]. rustc gets the `cargo:` lines of the
+/// whole build script, so this is per process, not per `Build`.
+static EMITTED_CPP_LINK_STDLIBS: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
 
 /// Add `value` to `emitted` unless it is already there, and tell whether it
 /// was added.
@@ -1488,12 +1492,35 @@ impl Build {
     ///
     /// rustc rejects a library that is passed twice when either mention has link
     /// modifiers ("overriding linking modifiers from command line is not
-    /// supported"). The C++ stdlib is therefore emitted only once per `Build`,
-    /// shared with its clones, however many times it is compiled. A build script
-    /// that links the same C++ stdlib from two separate `Build`s with this option,
-    /// or links it both statically and dynamically, fails to build. Compile such
-    /// libraries with one `Build` or its clones, or set
-    /// [`cpp_link_stdlib(None)`](Build::cpp_link_stdlib) on all but one of them.
+    /// supported"). The C++ stdlib is therefore emitted only once per build
+    /// script process, however many `Build`s compile C++ and however many times.
+    /// A crate that links the same C++ stdlib both statically and dynamically,
+    /// or also links it with its own `cargo:rustc-link-lib` line or `#[link]`
+    /// attribute, still fails to build.
+    ///
+    /// The line comes right after the first library that links the C++ stdlib.
+    /// When the package's library is an rlib that is fine: the libraries go
+    /// into the rlib and the unbundled stdlib is linked after it. When the
+    /// libraries are linked directly instead, as for a package without a
+    /// library target or with a `cdylib` or `dylib` library, the lines reach the
+    /// linker in order. A linker that reads static libraries once, in order,
+    /// such as GNU ld, then misses the C++ stdlib symbols of every library
+    /// compiled after the first one; for a shared library this only shows up
+    /// when it is loaded. Set [`cpp_link_stdlib(None)`](Build::cpp_link_stdlib)
+    /// on every `Build` but the one compiled last, so the stdlib comes after all
+    /// of them:
+    ///
+    /// ```no_run
+    /// cc::Build::new()
+    ///     .file("src/a.cpp")
+    ///     .cpp(true)
+    ///     .cpp_link_stdlib(None)
+    ///     .compile("a");
+    /// cc::Build::new()
+    ///     .file("src/b.cpp")
+    ///     .cpp(true)
+    ///     .compile("b");
+    /// ```
     ///
     /// # Example
     ///
@@ -2457,7 +2484,7 @@ impl Build {
                 let stdlib = stdlib.to_string_lossy();
                 // rustc rejects a library passed twice when either mention has
                 // link modifiers, so a value that may carry them is emitted once
-                // per `Build`. `wasm32` and `pauthtest` may link the C++ stdlib
+                // per build script. `wasm32` and `pauthtest` may link the C++ stdlib
                 // below as well, so they keep a plain `static=`. So does Apple:
                 // rustc passes no static hint there and ld64 prefers the dylib,
                 // so an unbundled stdlib would silently link dynamically.
@@ -2475,7 +2502,7 @@ impl Build {
                 };
                 let emit = !once
                     || (self.cargo_output.metadata
-                        && push_if_new(&self.build_cache.emitted_cpp_link_stdlibs, &link_lib));
+                        && push_if_new(&EMITTED_CPP_LINK_STDLIBS, &link_lib));
                 if emit {
                     self.cargo_output
                         .print_metadata(&format_args!("cargo:rustc-link-lib={link_lib}"));
