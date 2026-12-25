@@ -1,0 +1,13 @@
+[package]
+name = "cc-libc-headers-linux"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Linux kernel UAPI headers for cross compiling C code with `cc` and Clang."
+repository.workspace = true
+license = "(MIT OR Apache-2.0) AND GPL-2.0-only WITH Linux-syscall-note"
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
