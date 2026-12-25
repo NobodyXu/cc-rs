@@ -75,8 +75,15 @@ fn gnu_debug() {
 #[test]
 fn gnu_debug_limited() {
     let test = Test::gnu();
-    test.gcc().debug_str("limited").file("foo.c").compile("foo");
-    test.cmd(0).must_not_have("-g").must_have("-g1");
+    test.gcc()
+        .target("x86_64-unknown-linux-gnu")
+        .debug_str("limited")
+        .file("foo.c")
+        .compile("foo");
+    // `-g1 -gdwarf-4` would be full debug info, the level has to come last.
+    test.cmd(0)
+        .must_not_have("-g")
+        .must_have_in_order("-gdwarf-4", "-g1");
 }
 
 #[test]
