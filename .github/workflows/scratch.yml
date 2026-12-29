@@ -4,21 +4,23 @@ on:
     branches: [scratch-macos-clang-fallback]
 permissions:
   contents: read
+concurrency:
+  group: scratch-macos
+  cancel-in-progress: true
 jobs:
-  demo:
-    runs-on: macos-latest
+  ar:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-14]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: clang --version; which -a clang cc ar arm-none-eabi-gcc llvm-ar || true
-      - run: rustup update stable --no-self-update && rustup default stable && rustup target add thumbv7em-none-eabi thumbv7em-none-eabihf riscv32imc-unknown-none-elf
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add thumbv7em-none-eabi
       - run: |
-          cd scratch-demo
-          for t in thumbv7em-none-eabi thumbv7em-none-eabihf riscv32imc-unknown-none-elf; do
-            echo "=== $t"; cargo build --target $t || echo "BUILD FAILED $t"
+          cd scratch-ar; bash run.sh
+          for x in $(ls -d /Applications/Xcode_*.app | sort -V | awk 'NR==1{print} {l=$0} END{print l}' | uniq); do
+            echo "#### $x"; DEVELOPER_DIR=$x/Contents/Developer bash run.sh
           done
-      - run: |
-          cd scratch-demo
-          a=$(find target/thumbv7em-none-eabi -name libf.a | head -1)
-          ar t $a; $(rustc --print sysroot)/lib/rustlib/*/bin/rust-lld -flavor gnu --version || true
-          CC=clang cargo build --target riscv32imc-unknown-none-elf || echo "RISC-V with CC=clang failed"
+          ls /opt/homebrew/opt | grep -i llvm || true
