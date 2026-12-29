@@ -127,7 +127,10 @@
 //!   `RANLIB` isn't set, `cc` names that tool for many targets with a prefix,
 //!   such as `arm-linux-gnueabi-gcc`. This variable sets that prefix, for
 //!   example `arm-linux-gnueabi-`. If it isn't set, a `RUSTC_LINKER` from Cargo
-//!   that ends in `-gcc` gives the prefix instead.
+//!   that ends in `-gcc` gives the prefix instead. If neither gives one, and
+//!   the GCC that `cc` would use for a target without an OS or with `NuttX`,
+//!   such as `arm-none-eabi-gcc`, isn't on `PATH`, `cc` uses `clang` (or
+//!   `clang++`) if that can compile for the target.
 //! * `CRATE_CC_NO_DEFAULTS` - the default compiler flags may cause conflicts in
 //!   some cross compiling scenarios. Setting this variable
 //!   will disable the generation of default compiler
@@ -4791,6 +4794,7 @@ impl Build {
         let tool = match tool_opt {
             Some(t) => t,
             None => {
+                let mut is_clang_fallback = false;
                 let compiler: PathBuf = if cfg!(windows) && target.os == "windows" {
                     if target.env == "msvc" {
                         msvc.into()
@@ -4828,13 +4832,20 @@ impl Build {
                     // See for details: https://github.com/rust-lang/cc-rs/pull/1319
                     if self.cpp { "q++" } else { "qcc" }.into()
                 } else if self.get_is_cross_compile()? {
-                    let prefix = self.prefix_for_target(raw_target);
-                    match prefix {
-                        Some(prefix) => {
-                            let cc = if target.abi == "llvm" { clang } else { gnu };
-                            format!("{prefix}-{cc}").into()
+                    let cc = if target.abi == "llvm" { clang } else { gnu };
+                    if let Some(prefix) = self.prefix_from_env() {
+                        format!("{prefix}-{cc}").into()
+                    } else if let Some(prefix) = self.known_prefix(raw_target) {
+                        let gcc = PathBuf::from(format!("{prefix}-{cc}"));
+                        match self.bare_metal_clang_fallback(&gcc, clang, &target) {
+                            Some(clang) => {
+                                is_clang_fallback = true;
+                                clang
+                            }
+                            None => gcc,
                         }
-                        None => default.into(),
+                    } else {
+                        default.into()
                     }
                 } else {
                     default.into()
@@ -4847,6 +4858,12 @@ impl Build {
                     &self.cargo_output,
                     out_dir,
                 );
+                if is_clang_fallback && target.arch == "arm" {
+                    // Like rustc, `arm-none-eabi-gcc` makes enums as small as
+                    // their values allow, but Clang makes them as large as
+                    // `int`.
+                    t.push_arg_str("-fshort-enums");
+                }
                 self.apply_rustc_wrapper_fallback(&mut t);
                 t
             }
@@ -4978,6 +4995,44 @@ impl Build {
         }
 
         Ok(tool)
+    }
+
+    /// The `clang` (or `clang++`) on `PATH`, if it can stand in for `gcc`, the
+    /// GNU cross-compiler that cc knows for `target`.
+    ///
+    /// It can if `gcc` isn't on `PATH`, the target has no OS whose headers and
+    /// libraries Clang would need a sysroot for, and this Clang was built with
+    /// a backend for the target, which Apple's isn't for RISC-V.
+    fn bare_metal_clang_fallback(
+        &self,
+        gcc: &Path,
+        clang: &str,
+        target: &TargetInfo<'_>,
+    ) -> Option<PathBuf> {
+        // NuttX is built from source together with its libc, so there is no
+        // sysroot for it either.
+        if !matches!(target.os, "none" | "nuttx") || self.cuda {
+            return None;
+        }
+
+        let path_entries = self.get_env_overridable("PATH").map(|path| &**path);
+        if self.which(gcc, path_entries).is_some() {
+            return None;
+        }
+
+        let clang = Tool::new(
+            self.which(Path::new(clang), path_entries)?,
+            &self.env,
+            &self.build_cache.cached_compiler_family,
+            &self.cargo_output,
+            self.get_out_dir().ok(),
+        );
+        // The check compiles for `target`, so it fails without the backend.
+        let works = clang.is_like_clang()
+            && self
+                .is_flag_supported_inner(OsStr::new("-fshort-enums"), &clang, target, &mut None)
+                .unwrap_or(false);
+        works.then_some(clang.path)
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
@@ -5626,6 +5681,13 @@ impl Build {
 
     // FIXME: Use parsed target instead of raw target.
     fn prefix_for_target(&self, target: &str) -> Option<Cow<'static, str>> {
+        self.prefix_from_env()
+            .map(Cow::Owned)
+            .or_else(|| self.known_prefix(target).map(Cow::Borrowed))
+    }
+
+    /// The GNU toolchain prefix that the user chose.
+    fn prefix_from_env(&self) -> Option<String> {
         // CROSS_COMPILE is of the form: "arm-linux-gnueabi-"
         self.get_env("CROSS_COMPILE")
             .map(|s| s.to_string_lossy().trim_end_matches('-').to_owned())
@@ -5633,28 +5695,28 @@ impl Build {
             // exports, means no prefix, not the prefix `""`: `-gcc` is no
             // compiler, and the fallbacks below still apply.
             .filter(|prefix| !prefix.is_empty())
-            .map(Cow::Owned)
             .or_else(|| {
                 // Put aside RUSTC_LINKER's prefix to be used as second choice, after CROSS_COMPILE
                 self.get_cargo_env("RUSTC_LINKER").and_then(|var| {
                     var.to_string_lossy()
                         .strip_suffix("-gcc")
                         .map(str::to_string)
-                        .map(Cow::Owned)
                 })
             })
-            .or_else(|| {
-                if let Some(prefix) = lookup_sorted(Self::GNU_PREFIXES, target) {
-                    return Some(Cow::Borrowed(prefix));
-                }
-                for (candidate, prefixes) in Self::GNU_PREFIX_CANDIDATES {
-                    if *candidate == target {
-                        // explicit None if not found, so caller knows to fall back
-                        return self.find_working_gnu_prefix(prefixes).map(Cow::Borrowed);
-                    }
-                }
-                None
-            })
+    }
+
+    /// The GNU toolchain prefix that `target` usually has.
+    fn known_prefix(&self, target: &str) -> Option<&'static str> {
+        if let Some(prefix) = lookup_sorted(Self::GNU_PREFIXES, target) {
+            return Some(prefix);
+        }
+        for (candidate, prefixes) in Self::GNU_PREFIX_CANDIDATES {
+            if *candidate == target {
+                // explicit None if not found, so caller knows to fall back
+                return self.find_working_gnu_prefix(prefixes);
+            }
+        }
+        None
     }
 
     /// Some platforms have multiple, compatible, canonical prefixes. Look through

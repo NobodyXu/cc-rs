@@ -4515,6 +4515,136 @@ fn nuttx_arm_gnu_toolchain() {
     }
 }
 
+/// A test with only the given tools on `PATH`, and no prefix set.
+fn bare_metal_test(tools: &[&str]) -> Test {
+    let mut test = Test::new();
+    test.env.remove("CROSS_COMPILE");
+    test.env.remove("RUSTC_LINKER");
+    test.env.set("PATH", test.td.path());
+    for tool in tools {
+        test.shim(tool);
+    }
+    test
+}
+
+fn bare_metal_build(test: &Test, target: &str) -> cc::Build {
+    let mut build = test.gcc();
+    build
+        .target(target)
+        .host("x86_64-unknown-linux-gnu")
+        .env("PATH", test.td.path());
+    build
+}
+
+/// Without the GNU cross-compiler, a Clang that can compile for a bare-metal
+/// target is used.
+#[test]
+fn bare_metal_falls_back_to_clang() {
+    let test = bare_metal_test(&["clang", "clang++", "ar"]);
+    for (target, llvm_target, is_arm) in [
+        ("thumbv7em-none-eabihf", "thumbv7em-none-eabihf", true),
+        ("armv7r-none-eabi", "armv7r-none-eabi", true),
+        ("thumbv7em-nuttx-eabihf", "thumbv7em-none-eabihf", true),
+        ("riscv32imc-unknown-none-elf", "riscv32", false),
+        ("riscv64gc-unknown-none-elf", "riscv64", false),
+    ] {
+        for (cpp, name) in [(false, "clang"), (true, "clang++")] {
+            let mut build = bare_metal_build(&test, target);
+            build.cpp(cpp);
+            let compiler = build.try_get_compiler().unwrap();
+            assert_eq!(
+                compiler.path(),
+                test.td
+                    .path()
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                "{target}"
+            );
+            assert!(compiler.is_like_clang(), "{target}");
+            let has = |arg: &str| compiler.args().iter().any(|a| a == arg);
+            assert!(has(&format!("--target={llvm_target}")), "{target}");
+            // `arm-none-eabi-gcc` and rustc have small enums, Clang doesn't.
+            assert_eq!(has("-fshort-enums"), is_arm, "{target}");
+        }
+        assert_eq!(
+            bare_metal_build(&test, target).get_archiver().get_program(),
+            "ar",
+            "{target}"
+        );
+    }
+}
+
+/// Flags of the build come after `-fshort-enums`, so they can undo it.
+#[test]
+fn bare_metal_clang_fallback_enum_size_can_be_changed() {
+    let test = bare_metal_test(&["clang", "ar"]);
+    bare_metal_build(&test, "thumbv7em-none-eabi")
+        .flag("-fno-short-enums")
+        .file("foo.c")
+        .compile("foo");
+    test.cmd(0)
+        .must_have_in_order("-fshort-enums", "-fno-short-enums");
+}
+
+/// The compiler for a bare-metal target with only `tools` on `PATH`, after
+/// `set_up` has changed the environment that cc reads.
+#[track_caller]
+fn bare_metal_compiler(tools: &[&str], set_up: impl FnOnce(&mut Test)) -> std::path::PathBuf {
+    let mut test = bare_metal_test(tools);
+    set_up(&mut test);
+    bare_metal_build(&test, "thumbv7em-none-eabi")
+        .try_get_compiler()
+        .unwrap()
+        .path()
+        .to_owned()
+}
+
+#[test]
+fn bare_metal_prefers_gnu_compiler_to_clang() {
+    let gcc = std::path::Path::new("arm-none-eabi-gcc");
+    let tools = ["clang", "arm-none-eabi-gcc"];
+    assert_eq!(bare_metal_compiler(&tools, |_| {}), gcc);
+
+    // Only on the `PATH` from `Build::env`, which the compiler runs with.
+    let compiler = bare_metal_compiler(&tools, |test| {
+        test.env.set("PATH", test.td.path().join("empty"));
+    });
+    assert_eq!(compiler, gcc);
+}
+
+/// The user's choice is kept even if it isn't on `PATH`.
+#[test]
+fn bare_metal_keeps_chosen_compiler() {
+    for (key, value) in [
+        ("CROSS_COMPILE", "my-arm-"),
+        ("RUSTC_LINKER", "my-arm-gcc"),
+        ("CC", "my-arm-gcc"),
+    ] {
+        let compiler = bare_metal_compiler(&["clang"], |test| test.env.set(key, value));
+        assert_eq!(compiler, std::path::Path::new("my-arm-gcc"), "{key}");
+    }
+}
+
+/// If Clang can't stand in for the GNU cross-compiler, that is the one to name
+/// in the error.
+#[test]
+fn bare_metal_names_missing_gnu_compiler() {
+    let gcc = std::path::Path::new("arm-none-eabi-gcc");
+    assert_eq!(bare_metal_compiler(&["cc"], |_| {}), gcc);
+
+    let test = bare_metal_test(&["clang"]);
+    // Clang has no backend for the target.
+    let mut build = bare_metal_build(&test, "thumbv7em-none-eabi");
+    build.env("CC_SHIM_FAIL_IF_ARG", "--target=thumbv7em-none-eabi");
+    assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
+
+    // Clang would need a sysroot.
+    let build = bare_metal_build(&test, "aarch64-unknown-linux-gnu");
+    assert_eq!(
+        build.try_get_compiler().unwrap().path(),
+        std::path::Path::new("aarch64-linux-gnu-gcc")
+    );
+}
+
 /// An empty `CROSS_COMPILE` is no prefix: the `RUSTC_LINKER` fallback still
 /// applies, and the compiler isn't `-gcc`.
 #[test]
