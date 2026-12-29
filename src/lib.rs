@@ -131,7 +131,7 @@
 //!   the GCC that `cc` would use for a target without an OS or with `NuttX`,
 //!   such as `arm-none-eabi-gcc`, isn't on `PATH`, `cc` uses `clang` (or
 //!   `clang++`) if that can compile for the target, unless the default flags
-//!   are disabled.
+//!   are disabled. On an Apple host this also needs `llvm-ar`, or `AR`.
 //! * `CRATE_CC_NO_DEFAULTS` - the default compiler flags may cause conflicts in
 //!   some cross compiling scenarios. Setting this variable
 //!   will disable the generation of default compiler
@@ -4852,13 +4852,12 @@ impl Build {
                     if let Some(prefix) = self.prefix_from_env() {
                         format!("{prefix}-{cc}").into()
                     } else if let Some(prefix) = self.known_prefix(raw_target) {
-                        let gcc = PathBuf::from(format!("{prefix}-{cc}"));
-                        match self.bare_metal_clang_fallback(&gcc, clang, &target) {
+                        match self.bare_metal_clang_fallback(prefix, gnu, clang, &target) {
                             Some(clang) => {
                                 is_clang_fallback = true;
                                 clang
                             }
-                            None => gcc,
+                            None => format!("{prefix}-{cc}").into(),
                         }
                     } else {
                         default.into()
@@ -4887,6 +4886,11 @@ impl Build {
                         // precision, which not all cores have.
                         if let Some(fpu) = Self::gnu_arm_fpu(&target) {
                             t.push_arg_str(fpu);
+                        }
+                        // Clang makes Arm instructions for targets such as
+                        // `thumbv7r` otherwise.
+                        if target.full_arch.starts_with("thumb") {
+                            t.push_arg_str("-mthumb");
                         }
                     }
                 }
@@ -5023,16 +5027,18 @@ impl Build {
         Ok(tool)
     }
 
-    /// The `clang` (or `clang++`) on `PATH`, if it can stand in for `gcc`, the
-    /// GNU cross-compiler that cc knows for `target`.
+    /// The `clang` (or `clang++`) on `PATH`, if it can stand in for the GNU
+    /// cross-compiler `{prefix}-{gnu}` that cc knows for `target`.
     ///
-    /// It can if `gcc` isn't on `PATH`, the target has no OS whose headers and
-    /// libraries Clang would need a sysroot for, and this Clang was built with
-    /// a backend for the target, which not every Clang is. It also needs
-    /// `--target`, one of the default flags, to not compile for the host.
+    /// It can if that compiler isn't on `PATH`, the target has no OS whose
+    /// headers and libraries Clang would need a sysroot for, and this Clang was
+    /// built with a backend for the target, which Apple's isn't for RISC-V. It
+    /// also needs `--target`, one of the default flags, to not compile for the
+    /// host, and an archiver that knows the target's object files.
     fn bare_metal_clang_fallback(
         &self,
-        gcc: &Path,
+        prefix: &str,
+        gnu: &str,
         clang: &str,
         target: &TargetInfo<'_>,
     ) -> Option<PathBuf> {
@@ -5043,7 +5049,11 @@ impl Build {
         }
 
         let path_entries = self.get_env_overridable("PATH").map(|path| &**path);
-        if self.which(gcc, path_entries).is_some() {
+        let has_gnu_tool = |tool: &str| {
+            let tool = format!("{prefix}-{tool}");
+            self.which(Path::new(&tool), path_entries).is_some()
+        };
+        if has_gnu_tool(gnu) {
             return None;
         }
 
@@ -5059,7 +5069,24 @@ impl Build {
             && self
                 .is_flag_supported_inner(OsStr::new("-fshort-enums"), &clang, target, &mut None)
                 .unwrap_or(false);
-        works.then_some(clang.path)
+        if !works {
+            return None;
+        }
+
+        // Apple's `ar` leaves object files that aren't Mach-O out of the
+        // library, so linking would fail with undefined symbols.
+        let host_is_apple = self
+            .get_host()
+            .map_or(false, |host| host.contains("-apple-"));
+        if host_is_apple
+            && self.archiver.is_none()
+            && self.env_tool("AR").is_none()
+            && !has_gnu_tool("ar")
+            && self.find_llvm_tool_next_to(&clang, "llvm-ar").is_none()
+        {
+            return None;
+        }
+        Some(clang.path)
     }
 
     /// `llvm-ar` or `llvm-ranlib` for `tool`, from the Clang that cc uses
