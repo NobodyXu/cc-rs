@@ -1,0 +1,24 @@
+name: scratch macOS clang fallback
+on:
+  push:
+    branches: [scratch-macos-clang-fallback]
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: clang --version; which -a clang cc ar arm-none-eabi-gcc llvm-ar || true
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add thumbv7em-none-eabi thumbv7em-none-eabihf riscv32imc-unknown-none-elf
+      - run: |
+          cd scratch-demo
+          for t in thumbv7em-none-eabi thumbv7em-none-eabihf riscv32imc-unknown-none-elf; do
+            echo "=== $t"; cargo build --target $t || echo "BUILD FAILED $t"
+          done
+      - run: |
+          cd scratch-demo
+          a=$(find target/thumbv7em-none-eabi -name libf.a | head -1)
+          ar t $a; $(rustc --print sysroot)/lib/rustlib/*/bin/rust-lld -flavor gnu --version || true
+          CC=clang cargo build --target riscv32imc-unknown-none-elf || echo "RISC-V with CC=clang failed"
