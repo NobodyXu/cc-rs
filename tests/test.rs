@@ -4564,6 +4564,7 @@ fn bare_metal_falls_back_to_clang() {
             assert!(has(&format!("--target={llvm_target}")), "{target}");
             // `arm-none-eabi-gcc` and rustc have small enums, Clang doesn't.
             assert_eq!(has("-fshort-enums"), is_arm, "{target}");
+            assert_eq!(has("-mthumb"), target.starts_with("thumb"), "{target}");
         }
         assert_eq!(
             bare_metal_build(&test, target).get_archiver().get_program(),
@@ -4623,6 +4624,30 @@ fn bare_metal_clang_fallback_archiver() {
     test.env.set("CC", "clang");
     let build = bare_metal_build(&test, target);
     assert_eq!(build.get_archiver().get_program(), "ar");
+}
+
+/// Apple's `ar` can't archive the objects, so without another archiver the
+/// error is better than a library that lacks them.
+#[test]
+fn bare_metal_clang_fallback_needs_other_archiver_on_apple() {
+    let is_clang = |tools: &[&str], ar: Option<&str>| {
+        let mut test = bare_metal_test(tools);
+        if let Some(ar) = ar {
+            test.env.set("AR", ar);
+        }
+        let compiler = bare_metal_build(&test, "thumbv7em-none-eabi")
+            .host("aarch64-apple-darwin")
+            .try_get_compiler()
+            .unwrap();
+        if !compiler.is_like_clang() {
+            assert_eq!(compiler.path(), std::path::Path::new("arm-none-eabi-gcc"));
+        }
+        compiler.is_like_clang()
+    };
+    assert!(!is_clang(&["clang", "ar"], None));
+    assert!(is_clang(&["clang", "ar", "llvm-ar"], None));
+    assert!(is_clang(&["clang", "ar", "arm-none-eabi-ar"], None));
+    assert!(is_clang(&["clang", "ar"], Some("my-ar")));
 }
 
 /// `--target` is a default flag, and without it Clang compiles for the host.
