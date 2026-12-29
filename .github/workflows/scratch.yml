@@ -8,19 +8,17 @@ concurrency:
   group: scratch-macos
   cancel-in-progress: true
 jobs:
-  ar:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-14]
-    timeout-minutes: 10
+  demo:
+    runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update && rustup default stable && rustup target add thumbv7em-none-eabi
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add thumbv7em-none-eabi thumbv7r-none-eabihf riscv32imc-unknown-none-elf
       - run: |
-          cd scratch-ar; bash run.sh
-          for x in $(ls -d /Applications/Xcode_*.app | sort -V | awk 'NR==1{print} {l=$0} END{print l}' | uniq); do
-            echo "#### $x"; DEVELOPER_DIR=$x/Contents/Developer bash run.sh
-          done
-          ls /opt/homebrew/opt | grep -i llvm || true
+          cd scratch-demo
+          b() { for t in thumbv7em-none-eabi thumbv7r-none-eabihf riscv32imc-unknown-none-elf; do echo "=== $1 $t"; cargo clean -q; cargo build --target $t && echo "BUILD OK $1 $t" || echo "BUILD FAILED $1 $t"; done; }
+          b apple-only
+          ls -d /opt/homebrew/opt/llvm* || brew install llvm
+          L=$(ls -d /opt/homebrew/opt/llvm* | head -1); echo "using $L"; "$L/bin/clang" --version | head -1
+          PATH="$L/bin:$PATH" b brew-llvm
+      - run: cd scratch-ar && bash run.sh
