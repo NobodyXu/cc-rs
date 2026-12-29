@@ -130,7 +130,8 @@
 //!   that ends in `-gcc` gives the prefix instead. If neither gives one, and
 //!   the GCC that `cc` would use for a target without an OS or with `NuttX`,
 //!   such as `arm-none-eabi-gcc`, isn't on `PATH`, `cc` uses `clang` (or
-//!   `clang++`) if that can compile for the target.
+//!   `clang++`) if that can compile for the target, unless the default flags
+//!   are disabled.
 //! * `CRATE_CC_NO_DEFAULTS` - the default compiler flags may cause conflicts in
 //!   some cross compiling scenarios. Setting this variable
 //!   will disable the generation of default compiler
@@ -3155,9 +3156,7 @@ impl Build {
                 .push((OsStr::new("LC_ALL").into(), OsStr::new("C").into()));
         }
 
-        // Disable default flag generation via `no_default_flags` or environment variable
-        let no_defaults = self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS");
-        if !no_defaults {
+        if !self.has_no_default_flags() {
             self.add_default_flags(&mut cmd, &target, opt_level, &mut flag_support_key)?;
         }
 
@@ -3302,6 +3301,12 @@ impl Build {
         Ok(cmd)
     }
 
+    /// Whether default flag generation is disabled, via `no_default_flags` or
+    /// the environment variable.
+    fn has_no_default_flags(&self) -> bool {
+        self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS")
+    }
+
     /// The architecture flags GCC gets for Arm targets, by how the target's
     /// architecture starts, and the lowest common denominator FPU of their
     /// `eabihf` variants. The first match wins.
@@ -3329,6 +3334,17 @@ impl Build {
         ("armv8r", &["-march=armv8-r"], Some("-mfpu=fp-armv8")),
         ("thumbv8r", &["-march=armv8-r"], Some("-mfpu=fp-armv8")),
     ];
+
+    /// The FPU flag that GCC gets for an Arm target, if it is an `eabihf` one.
+    fn gnu_arm_fpu(target: &TargetInfo<'_>) -> Option<&'static str> {
+        if target.abi != "eabihf" {
+            return None;
+        }
+        let (_, _, fpu) = Self::GNU_ARM_ARCHS
+            .iter()
+            .find(|(prefix, ..)| target.full_arch.starts_with(prefix))?;
+        *fpu
+    }
 
     fn add_default_flags(
         &self,
@@ -3754,14 +3770,14 @@ impl Build {
                 if target.full_arch.starts_with("thumb") {
                     cmd.push_arg_str("-mthumb");
                 }
-                for (prefix, flags, eabihf_fpu) in Self::GNU_ARM_ARCHS {
+                for (prefix, flags, _) in Self::GNU_ARM_ARCHS {
                     if target.full_arch.starts_with(prefix) {
                         cmd.push_args(flags);
-                        if let (Some(fpu), "eabihf") = (eabihf_fpu, target.abi) {
-                            cmd.push_arg_str(fpu);
-                        }
                         break;
                     }
+                }
+                if let Some(fpu) = Self::gnu_arm_fpu(target) {
+                    cmd.push_arg_str(fpu);
                 }
 
                 if target.arch == "riscv32" || target.arch == "riscv64" {
@@ -4858,11 +4874,21 @@ impl Build {
                     &self.cargo_output,
                     out_dir,
                 );
-                if is_clang_fallback && target.arch == "arm" {
-                    // Like rustc, `arm-none-eabi-gcc` makes enums as small as
-                    // their values allow, but Clang makes them as large as
-                    // `int`.
-                    t.push_arg_str("-fshort-enums");
+                if is_clang_fallback {
+                    t.is_gcc_fallback = true;
+                    if target.arch == "arm" {
+                        // Like rustc, `arm-none-eabi-gcc` makes enums as small
+                        // as their values allow, but Clang makes them as large
+                        // as `int`.
+                        t.push_arg_str("-fshort-enums");
+                        // Clang assumes no FPU for Armv7-R, and then passes
+                        // floats in core registers despite `eabihf`. For
+                        // Armv8-M Mainline it assumes one with double
+                        // precision, which not all cores have.
+                        if let Some(fpu) = Self::gnu_arm_fpu(&target) {
+                            t.push_arg_str(fpu);
+                        }
+                    }
                 }
                 self.apply_rustc_wrapper_fallback(&mut t);
                 t
@@ -5002,7 +5028,8 @@ impl Build {
     ///
     /// It can if `gcc` isn't on `PATH`, the target has no OS whose headers and
     /// libraries Clang would need a sysroot for, and this Clang was built with
-    /// a backend for the target, which Apple's isn't for RISC-V.
+    /// a backend for the target, which not every Clang is. It also needs
+    /// `--target`, one of the default flags, to not compile for the host.
     fn bare_metal_clang_fallback(
         &self,
         gcc: &Path,
@@ -5011,7 +5038,7 @@ impl Build {
     ) -> Option<PathBuf> {
         // NuttX is built from source together with its libc, so there is no
         // sysroot for it either.
-        if !matches!(target.os, "none" | "nuttx") || self.cuda {
+        if !matches!(target.os, "none" | "nuttx") || self.cuda || self.has_no_default_flags() {
             return None;
         }
 
@@ -5033,6 +5060,21 @@ impl Build {
                 .is_flag_supported_inner(OsStr::new("-fshort-enums"), &clang, target, &mut None)
                 .unwrap_or(false);
         works.then_some(clang.path)
+    }
+
+    /// `llvm-ar` or `llvm-ranlib` for `tool`, from the Clang that cc uses
+    /// because the GNU toolchain is missing. The host's `ar` may be missing too,
+    /// or not know the target's object files.
+    fn llvm_tool_of_clang_fallback(&self, target: &TargetInfo<'_>, tool: &str) -> Option<PathBuf> {
+        // Don't look for the compiler if it can't be the fallback.
+        if !matches!(target.os, "none" | "nuttx") {
+            return None;
+        }
+        let compiler = self.get_base_compiler().ok()?;
+        if !compiler.is_gcc_fallback {
+            return None;
+        }
+        self.find_llvm_tool_next_to(&compiler, &format!("llvm-{tool}"))
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
@@ -5488,9 +5530,13 @@ impl Build {
                                         .ok()?;
                                     status.success().then_some(target_p)
                                 })
-                                .next()
-                                .unwrap_or_else(|| tool.to_string());
-                            name = chosen.into();
+                                .next();
+                            name = match chosen {
+                                Some(chosen) => chosen.into(),
+                                None => self
+                                    .llvm_tool_of_clang_fallback(&target, tool)
+                                    .unwrap_or_else(|| tool.into()),
+                            };
                             self.cmd(&name)
                         }
                         None => {
@@ -6400,11 +6446,17 @@ impl Build {
     }
 
     /// Find the LLVM tool `tool`, such as `llvm-lib`, that comes with
-    /// `compiler` if it is clang-cl: on its program search path, or next to it.
+    /// `compiler` if it is clang-cl.
     fn find_llvm_tool_next_to_clang_cl(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
         if !compiler.is_like_clang_cl() {
             return None;
         }
+        self.find_llvm_tool_next_to(compiler, tool)
+    }
+
+    /// Find the LLVM tool `tool` that comes with the Clang `compiler`: on its
+    /// program search path, or next to it.
+    fn find_llvm_tool_next_to(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
         self.search_programs(&compiler.path, Path::new(tool), &self.cargo_output)
             .or_else(|| {
                 let mut path = self.which(&compiler.path, None)?;

@@ -4573,6 +4573,73 @@ fn bare_metal_falls_back_to_clang() {
     }
 }
 
+/// Clang assumes no FPU for Armv7-R, and one with double precision for Armv8-M,
+/// so the fallback gets the FPU that GCC gets.
+#[test]
+fn bare_metal_clang_fallback_fpu() {
+    let test = bare_metal_test(&["clang"]);
+    for (target, fpu) in [
+        ("armv7r-none-eabihf", Some("-mfpu=vfpv3-d16")),
+        ("thumbv7r-none-eabihf", Some("-mfpu=vfpv3-d16")),
+        ("armebv7r-none-eabihf", Some("-mfpu=vfpv3-d16")),
+        ("thumbv8m.main-none-eabihf", Some("-mfpu=fpv5-sp-d16")),
+        ("thumbv8m.main-nuttx-eabihf", Some("-mfpu=fpv5-sp-d16")),
+        ("armv7r-none-eabi", None),
+        ("thumbv6m-none-eabi", None),
+    ] {
+        let compiler = bare_metal_build(&test, target).try_get_compiler().unwrap();
+        assert!(compiler.is_like_clang(), "{target}");
+        let found = compiler
+            .args()
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .find(|arg| arg.starts_with("-mfpu="));
+        assert_eq!(found, fpu, "{target}");
+    }
+}
+
+/// Without the GNU toolchain's `ar`, the one that comes with the Clang is used.
+#[test]
+fn bare_metal_clang_fallback_archiver() {
+    let target = "thumbv7em-none-eabi";
+    let llvm_tool = |test: &Test, tool: &str| {
+        test.td
+            .path()
+            .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX))
+    };
+
+    let mut test = bare_metal_test(&["clang", "llvm-ar", "llvm-ranlib", "ar"]);
+    let build = bare_metal_build(&test, target);
+    assert_eq!(
+        build.get_archiver().get_program(),
+        llvm_tool(&test, "llvm-ar")
+    );
+    assert_eq!(
+        build.get_ranlib().get_program(),
+        llvm_tool(&test, "llvm-ranlib")
+    );
+
+    // Not for a Clang that the user chose.
+    test.env.set("CC", "clang");
+    let build = bare_metal_build(&test, target);
+    assert_eq!(build.get_archiver().get_program(), "ar");
+}
+
+/// `--target` is a default flag, and without it Clang compiles for the host.
+#[test]
+fn bare_metal_no_clang_fallback_without_default_flags() {
+    let gcc = std::path::Path::new("arm-none-eabi-gcc");
+
+    let mut test = bare_metal_test(&["clang"]);
+    let mut build = bare_metal_build(&test, "thumbv7em-none-eabi");
+    build.no_default_flags(true);
+    assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
+
+    test.env.set("CRATE_CC_NO_DEFAULTS", "1");
+    let build = bare_metal_build(&test, "thumbv7em-none-eabi");
+    assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
+}
+
 /// Flags of the build come after `-fshort-enums`, so they can undo it.
 #[test]
 fn bare_metal_clang_fallback_enum_size_can_be_changed() {
