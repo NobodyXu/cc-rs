@@ -2,9 +2,9 @@ set -u
 T=thumbv7em-none-eabi
 clang --target=$T -fshort-enums -c f.c -o f.o; cp f.o g_a_rather_long_object_name.o
 try() { # name, then archive libf.a exists
-  echo "--- $1: members: $(ar t libf.a 2>&1 | tr '\n' ' ') size $(stat -f %z libf.a 2>/dev/null || stat -c %s libf.a)"
-  rustc --target $T -Cpanic=abort -L. -lstatic=f main_bin.rs -o bin1 >o1 2>&1 && echo "bin OK" || { echo "bin FAIL"; grep -E "error" o1 | head -3; }
-  rustc --target $T -Cpanic=abort -L. --crate-type rlib sys.rs -o libsys.rlib >o2 2>&1 && rustc --target $T -Cpanic=abort --extern sys=libsys.rlib main_lib.rs -o bin2 >o3 2>&1 && echo "lib OK" || { echo "lib FAIL"; cat o2 o3 | grep -E "error" | head -3; }
+  echo "--- $1: members: $(ar t libf.a 2>&1 | tr '\n' ' ') size $(wc -c < libf.a)"
+  rustc --edition 2021 --target $T -Cpanic=abort -L. -lstatic=f main_bin.rs -o bin1 >o1 2>&1 && echo "bin OK" || { echo "bin FAIL"; grep -E "error" o1 | head -3; }
+  rustc --edition 2021 --target $T -Cpanic=abort -L. --crate-type rlib sys.rs -o libsys.rlib >o2 2>&1 && rustc --edition 2021 --target $T -Cpanic=abort --extern sys=libsys.rlib main_lib.rs -o bin2 >o3 2>&1 && echo "lib OK" || { echo "lib FAIL"; cat o2 o3 | grep -E "error" | head -3; }
   rm -f libf.a libsys.rlib bin1 bin2 o1 o2 o3
 }
 echo "== $(clang --version | head -1)"
