@@ -5051,18 +5051,29 @@ fn riscv64_bsd_float_abi() {
     }
 }
 
+/// The ABI has to be the one rustc uses, or the objects don't link with Rust's.
 #[test]
-fn riscv32_bare_metal_float_abi() {
+fn gnu_riscv_march_and_mabi() {
     let test = Test::gnu();
-    for (target, abi) in [
-        ("riscv32imac-unknown-none-elf", "-mabi=ilp32"),
-        ("riscv32imac-unknown-nuttx-elf", "-mabi=ilp32"),
-        ("riscv32imafc-unknown-none-elf", "-mabi=ilp32f"),
-        ("riscv32imafc-unknown-nuttx-elf", "-mabi=ilp32f"),
-        ("riscv32imfc-unknown-none-elf", "-mabi=ilp32f"),
+    for (target, march, mabi) in [
+        ("riscv32imac-unknown-none-elf", "rv32imac", "ilp32"),
+        ("riscv32imac-unknown-nuttx-elf", "rv32imac", "ilp32"),
+        ("riscv32imafc-unknown-none-elf", "rv32imafc", "ilp32f"),
+        ("riscv32imafc-unknown-nuttx-elf", "rv32imafc", "ilp32f"),
+        ("riscv32imfc-unknown-none-elf", "rv32imfc", "ilp32f"),
+        ("riscv32gc-unknown-linux-gnu", "rv32gc", "ilp32d"),
+        ("riscv64imac-unknown-none-elf", "rv64imac", "lp64"),
+        ("riscv64gc-unknown-none-elf", "rv64gc", "lp64d"),
+        ("riscv64gc-unknown-nuttx-elf", "rv64gc", "lp64d"),
+        ("riscv64gc-unknown-hermit", "rv64gc", "lp64d"),
+        ("riscv64gc-unknown-linux-gnu", "rv64gc", "lp64d"),
+        // The name doesn't list the extensions.
+        ("riscv64a23-unknown-linux-gnu", "rv64gc", "lp64d"),
     ] {
         let tool = test.gcc().target(target).try_get_compiler().unwrap();
-        assert!(tool.args().iter().any(|a| a == abi), "{target}");
+        for flag in [format!("-march={march}"), format!("-mabi={mabi}")] {
+            assert!(tool.args().iter().any(|a| *a == *flag), "{target}: {flag}");
+        }
     }
 }
 
