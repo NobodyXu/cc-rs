@@ -325,8 +325,8 @@
 //!    the path of another `clang-cl.exe` to select it explicitly. Keep the MSVC
 //!    tools and SDK installed for their headers and libraries.
 //!
-//! By default, `cc` looks for Microsoft's `cl.exe`. Installing Clang does not
-//! change that choice. To prefer `clang-cl.exe`, set this in PowerShell before
+//! By default, `cc` looks for Microsoft's `cl.exe`, and uses `clang-cl` only if
+//! there is none. Installing Clang does not change that choice. To prefer `clang-cl.exe`, set this in PowerShell before
 //! starting the build or application that uses `cc`:
 //!
 //! ```powershell
@@ -5033,7 +5033,9 @@ impl Build {
                 }
             })
             .or_else(|| {
-                let mut t = cl_exe.clone()?;
+                let mut t = cl_exe
+                    .clone()
+                    .or_else(|| self.clang_cl_if_cl_is_missing(target, msvc, traditional))?;
                 self.apply_rustc_wrapper_fallback(&mut t);
                 Some(t)
             });
@@ -5266,6 +5268,56 @@ impl Build {
         }
 
         Ok(tool)
+    }
+
+    /// The clang-cl of Visual Studio, or else the one on `PATH`, if cc looked for
+    /// `cl.exe` (`msvc`) and there is none.
+    fn clang_cl_if_cl_is_missing(
+        &self,
+        target: &TargetInfo<'_>,
+        msvc: &str,
+        traditional: &str,
+    ) -> Option<Tool> {
+        if target.env != "msvc" || msvc != "cl.exe" || self.cuda {
+            return None;
+        }
+        let new_tool = |path| {
+            Tool::new(
+                path,
+                &self.env,
+                &self.build_cache.cached_compiler_family,
+                &self.cargo_output,
+                self.get_out_dir().ok(),
+            )
+        };
+        if cfg!(windows) {
+            // Without the variables of Visual Studio's environment, cc runs the
+            // `cl.exe` on `PATH` by its name.
+            if self.which(Path::new(msvc), None).is_some() {
+                return None;
+            }
+        } else {
+            // Other hosts use `cc`, which works if it is Clang, but GCC can't
+            // compile for MSVC.
+            if self.prefer_clang() {
+                return None;
+            }
+            if let Some(cc) = self.which(Path::new(traditional), None) {
+                if !new_tool(cc).is_like_gnu() {
+                    return None;
+                }
+            }
+        }
+        // Without `--target`, one of the default flags, clang-cl compiles for its
+        // own default target.
+        if (self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS"))
+            && self.get_is_cross_compile().unwrap_or(true)
+        {
+            return None;
+        }
+
+        self.find_msvc_tools_find_tool(target, "clang-cl.exe")
+            .or_else(|| self.which(Path::new("clang-cl"), None).map(new_tool))
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if

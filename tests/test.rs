@@ -7336,3 +7336,68 @@ fn cross_compile_gnu_arm_hint() {
         }
     }
 }
+
+/// Without a `cl.exe`, clang-cl is used, unless `cc` can compile for MSVC. A
+/// Windows host would find the `cl.exe` of Visual Studio.
+#[cfg(not(windows))]
+#[test]
+fn clang_cl_stands_in_for_missing_cl() {
+    use std::path::Path;
+
+    let compiler = |tools: &[&str], set_up: &dyn Fn(&mut Test, &mut cc::Build)| {
+        let mut test = Test::new();
+        for tool in tools {
+            test.shim(tool);
+        }
+        let mut build = test.gcc();
+        build
+            .target("x86_64-pc-windows-msvc")
+            .host("x86_64-unknown-linux-gnu")
+            .cargo_warnings(false)
+            .env("PATH", test.td.path());
+        set_up(&mut test, &mut build);
+        build.set_envs_snapshot(test.env.iter());
+        let compiler = build.try_get_compiler().unwrap();
+        let name = compiler.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(compiler.is_like_clang_cl(), name == "clang-cl");
+        if name == "clang-cl" {
+            assert!(compiler
+                .args()
+                .iter()
+                .any(|arg| arg == "--target=x86_64-pc-windows-msvc"));
+        }
+        name.to_owned()
+    };
+    let nothing: &dyn Fn(&mut Test, &mut cc::Build) = &|_, _| {};
+
+    // The `cc` shim is like GCC.
+    assert_eq!(compiler(&["cc", "clang-cl"], nothing), "clang-cl");
+    assert_eq!(compiler(&["clang-cl"], nothing), "clang-cl");
+    assert_eq!(compiler(&["cc"], nothing), "cc");
+    assert_eq!(
+        compiler(&["cc", "clang-cl"], &|_, b| {
+            b.cpp(true);
+        }),
+        "clang-cl"
+    );
+    // The user's choice is kept.
+    let chosen = compiler(&["cc", "clang-cl"], &|test, _| test.env.set("CC", "gcc"));
+    assert_eq!(chosen, "gcc");
+    // Without `--target`, clang-cl compiles for its default target.
+    let no_target = compiler(&["cc", "clang-cl"], &|_, b| {
+        b.no_default_flags(true);
+    });
+    assert_eq!(no_target, "cc");
+
+    // A `cl.exe` is preferred.
+    let (test, cl_exe) = msvc_prefer_clang_cl_env::test_with_cl_exe();
+    test.shim("clang-cl");
+    let compiler = test
+        .gcc()
+        .env("PATH", test.td.path())
+        .cargo_warnings(false)
+        .try_get_compiler()
+        .unwrap();
+    assert_eq!(compiler.path(), cl_exe);
+    assert_ne!(compiler.path(), Path::new("clang-cl"));
+}
