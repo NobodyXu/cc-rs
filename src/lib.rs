@@ -129,10 +129,12 @@
 //!   example `arm-linux-gnueabi-`. If it isn't set, a `RUSTC_LINKER` from Cargo
 //!   that ends in `-gcc` (or `-gcc.exe` on Windows) gives the prefix instead,
 //!   when compiling for Cargo's `TARGET`. If neither gives one, and the GCC that
-//!   `cc` would use for a target without an OS or with `NuttX`, such as
-//!   `arm-none-eabi-gcc`, isn't on `PATH`, `cc` uses `clang` (or `clang++`) if
-//!   that can compile for the target, unless the default flags are disabled. On
-//!   an Apple host this also needs `llvm-ar`, or `AR`.
+//!   `cc` would use for the target, such as `aarch64-linux-gnu-gcc`, isn't on
+//!   `PATH`, `cc` uses `clang` (or `clang++`) if that can compile for the
+//!   target, unless the default flags are disabled. Code that includes headers
+//!   of the target's C library then needs a sysroot, for example with
+//!   `--sysroot` in `CFLAGS`. On an Apple host this also needs `llvm-ar`, or
+//!   `AR`.
 //! * `CRATE_CC_NO_DEFAULTS` - the default compiler flags may cause conflicts in
 //!   some cross compiling scenarios. Setting this variable
 //!   will disable the generation of default compiler
@@ -3004,7 +3006,9 @@ impl Build {
         if !self.cuda && self.get_is_cross_compile().unwrap_or(false) {
             let target = self.get_raw_target()?;
             let family = if compiler.is_like_clang() {
-                Some(CrossCompiler::Clang)
+                Some(CrossCompiler::Clang {
+                    fallback_for: compiler.fallback_for.clone(),
+                })
             } else if compiler.is_like_gnu() {
                 Some(CrossCompiler::Gnu {
                     arm: self.get_target()?.arch == "arm",
@@ -5060,7 +5064,7 @@ impl Build {
         let tool = match tool_opt {
             Some(t) => t,
             None => {
-                let mut is_clang_fallback = false;
+                let mut missing_compiler = None;
                 let compiler: PathBuf = if cfg!(windows) && target.os == "windows" {
                     if target.env == "msvc" {
                         msvc.into()
@@ -5102,12 +5106,13 @@ impl Build {
                     if let Some(prefix) = self.prefix_from_env() {
                         format!("{prefix}-{cc}").into()
                     } else if let Some(prefix) = self.known_prefix(raw_target) {
-                        match self.bare_metal_clang_fallback(prefix, gnu, clang, target) {
+                        let prefixed = format!("{prefix}-{cc}");
+                        match self.cross_clang_fallback(prefix, &prefixed, clang, target) {
                             Some(clang) => {
-                                is_clang_fallback = true;
+                                missing_compiler = Some(prefixed.into());
                                 clang
                             }
-                            None => format!("{prefix}-{cc}").into(),
+                            None => prefixed.into(),
                         }
                     } else {
                         default.into()
@@ -5123,26 +5128,9 @@ impl Build {
                     &self.cargo_output,
                     out_dir,
                 );
-                if is_clang_fallback {
-                    t.is_gcc_fallback = true;
-                    if target.arch == "arm" {
-                        // Like rustc, `arm-none-eabi-gcc` makes enums as small
-                        // as their values allow, but Clang makes them as large
-                        // as `int`.
-                        t.push_arg_str("-fshort-enums");
-                        // Clang assumes no FPU for Armv7-R, and then passes
-                        // floats in core registers despite `eabihf`. For
-                        // Armv8-M Mainline it assumes one with double
-                        // precision, which not all cores have.
-                        if let Some(fpu) = Self::gnu_arm_fpu(target) {
-                            t.push_arg_str(fpu);
-                        }
-                        // Clang makes Arm instructions for targets such as
-                        // `thumbv7r` otherwise.
-                        if target.full_arch.starts_with("thumb") {
-                            t.push_arg_str("-mthumb");
-                        }
-                    }
+                if missing_compiler.is_some() {
+                    t.fallback_for = missing_compiler;
+                    Self::add_cross_clang_fallback_flags(&mut t, target);
                 }
                 self.apply_rustc_wrapper_fallback(&mut t);
                 t
@@ -5315,32 +5303,26 @@ impl Build {
         Ok(tool)
     }
 
-    /// The `clang` (or `clang++`) on `PATH`, if it can stand in for the GNU
-    /// cross-compiler `{prefix}-{gnu}` that cc knows for `target`.
+    /// The `clang` (or `clang++`) on `PATH`, if it can stand in for `missing`,
+    /// the cross-compiler that cc knows for `target`.
     ///
-    /// It can if that compiler isn't on `PATH`, the target has no OS whose
-    /// headers and libraries Clang would need a sysroot for, and this Clang was
-    /// built with a backend for the target, which Apple's isn't for RISC-V. It
-    /// also needs `--target`, one of the default flags, to not compile for the
-    /// host, and an archiver that knows the target's object files.
-    fn bare_metal_clang_fallback(
+    /// It can if that compiler isn't on `PATH`, and this Clang was built with a
+    /// backend for the target, which Apple's isn't for RISC-V. It also needs
+    /// `--target`, one of the default flags, to not compile for the host, and
+    /// an archiver that knows the target's object files. It may lack the
+    /// target's C library, which not all code needs, but must not use the
+    /// headers of another one.
+    fn cross_clang_fallback(
         &self,
         prefix: &str,
-        gnu: &str,
+        missing: &str,
         clang: &str,
         target: &TargetInfo<'_>,
     ) -> Option<PathBuf> {
-        // NuttX is built from source together with its libc, so there is no
-        // sysroot for it either.
-        if !matches!(target.os, "none" | "nuttx") || self.cuda || self.has_no_default_flags() {
-            return None;
-        }
-
-        let has_gnu_tool = |tool: &str| {
-            let tool = format!("{prefix}-{tool}");
-            self.which(Path::new(&tool), None).is_some()
-        };
-        if has_gnu_tool(gnu) {
+        if self.cuda
+            || self.has_no_default_flags()
+            || self.which(Path::new(missing), None).is_some()
+        {
             return None;
         }
 
@@ -5356,7 +5338,7 @@ impl Build {
             && self
                 .is_flag_supported_inner(OsStr::new("-fshort-enums"), &clang, target, &mut None)
                 .unwrap_or(false);
-        if !works {
+        if !works || self.uses_headers_of_other_libc(&clang, target) {
             return None;
         }
 
@@ -5368,7 +5350,9 @@ impl Build {
         if host_is_apple
             && self.archiver.is_none()
             && self.env_tool("AR").is_none()
-            && !has_gnu_tool("ar")
+            && self
+                .which(Path::new(&format!("{prefix}-ar")), None)
+                .is_none()
             && self.find_llvm_tool_next_to(&clang, "llvm-ar").is_none()
         {
             return None;
@@ -5376,18 +5360,99 @@ impl Build {
         Some(clang.path)
     }
 
+    /// Flags for a Clang from [`Build::cross_clang_fallback`], where it has
+    /// other defaults for `target` than rustc and the GNU cross-compiler.
+    fn add_cross_clang_fallback_flags(clang: &mut Tool, target: &TargetInfo<'_>) {
+        match target.arch {
+            "arm" => {
+                // Like rustc, `arm-none-eabi-gcc` makes enums as small as their
+                // values allow, but Clang makes them as large as `int`, as all
+                // of them do on Linux.
+                if matches!(target.os, "none" | "nuttx") {
+                    clang.push_arg_str("-fshort-enums");
+                }
+                // Clang assumes no FPU for Armv7-R, and then passes floats in
+                // core registers despite `eabihf`. For Armv8-M Mainline it
+                // assumes one with double precision, which not all cores have.
+                if let Some(fpu) = Self::gnu_arm_fpu(target) {
+                    clang.push_arg_str(fpu);
+                }
+                if matches!(target.os, "linux" | "netbsd") {
+                    let is_hard_float = target.abi == "eabihf";
+                    if target.full_arch.contains("v7") {
+                        // The LLVM target of some only says `arm`.
+                        clang.push_arg_str("-march=armv7-a");
+                        if target.full_arch.contains("neon") {
+                            clang.push_arg_str("-mfpu=neon");
+                        } else if is_hard_float {
+                            clang.push_arg_str("-mfpu=vfpv3-d16");
+                        }
+                    } else if target.full_arch == "arm" && target.os == "linux" {
+                        // Clang takes Armv5, or Armv7 on Debian and Ubuntu.
+                        clang.push_arg_str("-march=armv6");
+                        if is_hard_float {
+                            clang.push_arg_str("-mfpu=vfp");
+                        }
+                    }
+                }
+                // Clang makes Arm instructions for targets such as `thumbv7r`
+                // otherwise.
+                if target.full_arch.starts_with("thumb") {
+                    clang.push_arg_str("-mthumb");
+                }
+            }
+            // rustc passes floats in core registers for these.
+            "mips" if target.env == "musl" => clang.push_arg_str("-msoft-float"),
+            "powerpc" if target.abi == "spe" => clang.push_arg_str("-mspe"),
+            _ => {}
+        }
+    }
+
+    /// Whether `clang` finds the host's C library headers in `/usr/include`
+    /// although `target` has another C library.
+    ///
+    /// For example, for `x86_64-unknown-linux-musl` it takes glibc's without an
+    /// error, but their types and functions may not be the ones of musl.
+    fn uses_headers_of_other_libc(&self, clang: &Tool, target: &TargetInfo<'_>) -> bool {
+        // Clang takes no headers from there for a target without an OS.
+        if matches!(target.os, "none" | "nuttx") {
+            return false;
+        }
+        let Ok(raw_target) = self.get_raw_target() else {
+            return false;
+        };
+        let mut cmd = self.cmd(&clang.path);
+        cmd.arg(format!("--target={}", target.llvm_target(raw_target, None)));
+        // These may set a sysroot.
+        if let Ok(Some(flags)) = self.envflags(if self.cpp { "CXXFLAGS" } else { "CFLAGS" }) {
+            cmd.args(flags);
+        }
+        for flag in &self.flags {
+            cmd.arg(flag);
+        }
+        // Print the macros after including `features.h`, which glibc and musl have.
+        cmd.args(["-E", "-dM", "-include", "features.h", "-x"])
+            .arg(if self.cpp { "c++" } else { "c" })
+            .arg("-")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(output) = cmd.output() else {
+            return false;
+        };
+        if !output.status.success() {
+            // There are no such headers, or not for the target's architecture.
+            return false;
+        }
+        let is_glibc = String::from_utf8_lossy(&output.stdout).contains("#define __GLIBC__ ");
+        target.os != "linux" || is_glibc != (target.env == "gnu")
+    }
+
     /// `llvm-ar` or `llvm-ranlib` for `tool`, from the Clang that cc uses
     /// because the GNU toolchain is missing. The host's `ar` may be missing too,
     /// or not know the target's object files.
-    fn llvm_tool_of_clang_fallback(&self, target: &TargetInfo<'_>, tool: &str) -> Option<PathBuf> {
-        // Don't look for the compiler if it can't be the fallback.
-        if !matches!(target.os, "none" | "nuttx") {
-            return None;
-        }
+    fn llvm_tool_of_clang_fallback(&self, tool: &str) -> Option<PathBuf> {
         let compiler = self.get_base_compiler().ok()?;
-        if !compiler.is_gcc_fallback {
-            return None;
-        }
+        compiler.fallback_for.as_ref()?;
         self.find_llvm_tool_next_to(&compiler, &format!("llvm-{tool}"))
     }
 
@@ -5849,7 +5914,7 @@ impl Build {
                             name = match chosen {
                                 Some(chosen) => chosen.into(),
                                 None => self
-                                    .llvm_tool_of_clang_fallback(&target, tool)
+                                    .llvm_tool_of_clang_fallback(tool)
                                     .unwrap_or_else(|| tool.into()),
                             };
                             self.cmd(&name)
