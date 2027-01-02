@@ -5549,40 +5549,23 @@ fn clang_fallback_names_missing_gnu_compiler() {
     assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
 }
 
-/// The host's glibc headers may compile for a target with another C library, but
-/// don't fit it.
+/// Without knowing where Clang looks for headers, they may be the host's, which
+/// don't fit the target.
 #[test]
-fn clang_fallback_needs_headers_of_target_libc() {
+fn clang_fallback_needs_include_dirs() {
     let test = clang_fallback_test(&["clang"]);
-    for (target, gcc, fits_glibc, fits_musl) in [
-        (
-            "aarch64-unknown-linux-gnu",
-            "aarch64-linux-gnu-gcc",
-            true,
-            false,
-        ),
-        (
-            "aarch64-unknown-linux-musl",
-            "aarch64-linux-musl-gcc",
-            false,
-            true,
-        ),
-        ("x86_64-unknown-netbsd", "x86_64--netbsd-gcc", false, false),
-        // No libc, so Clang looks for no headers there.
-        ("thumbv7em-none-eabi", "arm-none-eabi-gcc", true, true),
+    for (target, gcc) in [
+        ("aarch64-unknown-linux-gnu", Some("aarch64-linux-gnu-gcc")),
+        // Clang has no headers of a C library for it anyway.
+        ("thumbv7em-none-eabi", None),
     ] {
-        for (macros, fits) in [
-            ("#define __GLIBC__ 2\n", fits_glibc),
-            ("#define _FEATURES_H\n", fits_musl),
-        ] {
-            let compiler = clang_fallback_build(&test, target)
-                .env("CC_SHIM_STDOUT", macros)
-                .try_get_compiler()
-                .unwrap();
-            assert_eq!(compiler.is_like_clang(), fits, "{target} {macros}");
-            if !fits {
-                assert_eq!(compiler.path(), std::path::Path::new(gcc));
-            }
+        let compiler = clang_fallback_build(&test, target)
+            .env("CC_SHIM_NO_INCLUDE_DIRS", "1")
+            .try_get_compiler()
+            .unwrap();
+        assert_eq!(compiler.is_like_clang(), gcc.is_none(), "{target}");
+        if let Some(gcc) = gcc {
+            assert_eq!(compiler.path(), std::path::Path::new(gcc));
         }
     }
 }

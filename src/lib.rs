@@ -636,6 +636,8 @@ struct BuildCache {
     /// The SDK versions `xcrun` gave, or `None` if it failed.
     apple_sdk_version_cache: RwLock<VecMap<AppleSdkKey, Option<Arc<str>>>>,
     cached_compiler_family: RwLock<CompilerFamilyLookupCache>,
+    /// Where Clang looks for system headers, or `None` if it didn't say.
+    clang_include_dirs_cache: RwLock<VecMap<IncludeDirsKey, Option<Arc<[PathBuf]>>>>,
     cached_uses_libcxx: RwLock<CppStdlibLookupCache>,
     emitted_cpp_link_stdlibs: Mutex<Vec<Box<str>>>,
     /// The variables `cargo:rerun-if-env-changed` was printed for.
@@ -655,6 +657,15 @@ struct BuildCache {
 #[derive(Debug, PartialEq)]
 struct AppleSdkKey {
     sdk: &'static str,
+    inherited: EnvSnapshot,
+    explicit: Box<EnvVars>,
+}
+
+/// Key of the cache for where Clang looks for system headers.
+#[derive(Debug, PartialEq)]
+struct IncludeDirsKey {
+    clang: Box<Path>,
+    args: Box<[OsString]>,
     inherited: EnvSnapshot,
     explicit: Box<EnvVars>,
 }
@@ -5311,7 +5322,7 @@ impl Build {
     /// `--target`, one of the default flags, to not compile for the host, and
     /// an archiver that knows the target's object files. It may lack the
     /// target's C library, which not all code needs, but must not use the
-    /// headers of another one.
+    /// host's headers if they don't fit the target.
     fn cross_clang_fallback(
         &self,
         prefix: &str,
@@ -5338,7 +5349,7 @@ impl Build {
             && self
                 .is_flag_supported_inner(OsStr::new("-fshort-enums"), &clang, target, &mut None)
                 .unwrap_or(false);
-        if !works || self.uses_headers_of_other_libc(&clang, target) {
+        if !works || self.uses_unfit_libc_headers(&clang, target) {
             return None;
         }
 
@@ -5408,43 +5419,64 @@ impl Build {
         }
     }
 
-    /// Whether `clang` finds the host's C library headers in `/usr/include`
-    /// although `target` has another C library.
+    /// Whether `clang` would take headers of the host's C library that don't fit
+    /// `target`, or may do so.
     ///
     /// For example, for `x86_64-unknown-linux-musl` it takes glibc's without an
     /// error, but their types and functions may not be the ones of musl.
-    fn uses_headers_of_other_libc(&self, clang: &Tool, target: &TargetInfo<'_>) -> bool {
+    fn uses_unfit_libc_headers(&self, clang: &Tool, target: &TargetInfo<'_>) -> bool {
         // Clang takes no headers from there for a target without an OS.
         if matches!(target.os, "none" | "nuttx") {
             return false;
         }
-        let Ok(raw_target) = self.get_raw_target() else {
-            return false;
+        let (Some(dirs), Ok(host)) = (self.clang_include_dirs(clang, target), self.get_host())
+        else {
+            return true;
         };
-        let mut cmd = self.cmd(&clang.path);
-        cmd.arg(format!("--target={}", target.llvm_target(raw_target, None)));
-        // These may set a sysroot.
-        if let Ok(Some(flags)) = self.envflags(if self.cpp { "CXXFLAGS" } else { "CFLAGS" }) {
-            cmd.args(flags);
+        let host_arch = TargetInfo::from_rustc_target(host).map_or("", |host| host.arch);
+        let host_dirs = ["/usr/include", "/usr/local/include", "/include"];
+        has_unfit_libc_headers(&dirs, &host_dirs.map(Path::new), target, host_arch)
+    }
+
+    /// The directories where `clang` looks for system headers for `target`, with
+    /// the flags of this build, as they may set a sysroot.
+    fn clang_include_dirs(&self, clang: &Tool, target: &TargetInfo<'_>) -> Option<Arc<[PathBuf]>> {
+        let clang_target = target.llvm_target(self.get_raw_target().ok()?, None);
+        let mut args: Vec<OsString> = vec![format!("--target={clang_target}").into()];
+        let flags = self.envflags(if self.cpp { "CXXFLAGS" } else { "CFLAGS" });
+        args.extend(flags.ok()?.into_iter().flatten().map(OsString::from));
+        args.extend(self.flags.iter().map(OsString::from));
+        // `-v` prints the directories, even if preprocessing fails.
+        let language = if self.cpp { "c++" } else { "c" };
+        args.extend(["-v", "-E", "-x", language, "-"].map(OsString::from));
+
+        let key = IncludeDirsKey {
+            clang: clang.path.as_path().into(),
+            args: args.into(),
+            inherited: self.env.inherited().clone(),
+            explicit: self.env.explicit.clone().into_boxed_slice(),
+        };
+        let cache = &self.build_cache.clang_include_dirs_cache;
+        if let Some(dirs) = cache.unpoisoned_read().get(&key) {
+            return dirs.clone();
         }
-        for flag in &self.flags {
-            cmd.arg(flag);
-        }
-        // Print the macros after including `features.h`, which glibc and musl have.
-        cmd.args(["-E", "-dM", "-include", "features.h", "-x"])
-            .arg(if self.cpp { "c++" } else { "c" })
-            .arg("-")
+        let output = self
+            .cmd(&clang.path)
+            .args(&*key.args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        let Ok(output) = cmd.output() else {
-            return false;
-        };
-        if !output.status.success() {
-            // There are no such headers, or not for the target's architecture.
-            return false;
-        }
-        let is_glibc = String::from_utf8_lossy(&output.stdout).contains("#define __GLIBC__ ");
-        target.os != "linux" || is_glibc != (target.env == "gnu")
+            .stdout(Stdio::null())
+            .output()
+            .ok()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dirs: Option<Arc<[PathBuf]>> = stderr
+            .split_once("#include <...> search starts here:")
+            .and_then(|(_, rest)| rest.split_once("End of search list."))
+            .map(|(dirs, _)| {
+                let dirs = dirs.lines().map(str::trim).filter(|dir| !dir.is_empty());
+                dirs.map(PathBuf::from).collect()
+            });
+        cache.unpoisoned_write().insert(key, dirs.clone());
+        dirs
     }
 
     /// `llvm-ar` or `llvm-ranlib` for `tool`, from the Clang that cc uses
@@ -7407,6 +7439,51 @@ impl AsmFileExt {
     }
 }
 
+/// Whether a Clang that looks for system headers in `dirs` finds those of the
+/// host's C library, in one of `host_dirs`, although they don't fit `target`.
+///
+/// Headers from elsewhere are from a sysroot, and so for the target.
+fn has_unfit_libc_headers(
+    dirs: &[PathBuf],
+    host_dirs: &[&Path],
+    target: &TargetInfo<'_>,
+    host_arch: &str,
+) -> bool {
+    // The C++ library has a `stdio.h` too, which includes the one of the C
+    // library.
+    let is_cpp = |dir: &Path| dir.components().any(|part| part.as_os_str() == "c++");
+    let has_stdio = |dir: &&PathBuf| !is_cpp(dir) && dir.join("stdio.h").is_file();
+    let Some(libc_dir) = dirs.iter().find(has_stdio) else {
+        return false;
+    };
+    if !host_dirs.contains(&libc_dir.as_path()) {
+        return false;
+    }
+
+    // These are made for one architecture.
+    let arch_header = dirs.iter().find_map(|dir| {
+        [("gnu", "gnu/stubs.h"), ("musl", "bits/alltypes.h")]
+            .iter()
+            .find(|(_, header)| dir.join(header).is_file())
+            .map(|(libc, _)| (dir, *libc))
+    });
+    match arch_header {
+        Some((dir, libc)) => {
+            // Debian has these headers in a directory for each architecture, and
+            // Clang looks in the one of the target. Others have only those of
+            // the host. On x86_64, glibc's can also be for x86.
+            let fits_arch = dir != libc_dir
+                || target.arch == host_arch
+                || (libc == "gnu" && target.arch == "x86" && host_arch == "x86_64");
+            !(target.os == "linux" && target.env == libc && fits_arch)
+        }
+        // On Debian, without the ones for the target, including a header is an
+        // error. But if this isn't glibc or musl, which have `features.h`, the
+        // host has another OS.
+        None => !libc_dir.join("features.h").is_file(),
+    }
+}
+
 fn check_exe(exe: PathBuf) -> Option<PathBuf> {
     if exe.is_file() {
         return Some(exe);
@@ -7429,6 +7506,65 @@ fn check_exe(exe: PathBuf) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clang_needs_libc_headers_for_target() {
+        const AARCH64_GNU: &str = "aarch64-unknown-linux-gnu";
+        const AARCH64_MUSL: &str = "aarch64-unknown-linux-musl";
+        const I686_GNU: &str = "i686-unknown-linux-gnu";
+        const X86_64_GNU: &str = "x86_64-unknown-linux-gnu";
+        const X86_64_MUSL: &str = "x86_64-unknown-linux-musl";
+        const NETBSD: &str = "x86_64-unknown-netbsd";
+
+        let temp = ::tempfile::tempdir().unwrap();
+        // Whether the headers in `usr/include` of the host, and those in the
+        // other directories where Clang looks for `target`, fit it.
+        let fits = |files: &[&str], other_dir: &str, target: &str, host_arch: &str| {
+            let root = temp.path().join("root");
+            let _ = fs::remove_dir_all(&root);
+            for file in files {
+                let file = root.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "").unwrap();
+            }
+            let host_dir = root.join("usr/include");
+            let dirs = [root.join(other_dir), host_dir.clone()];
+            let target = TargetInfo::from_rustc_target(target).unwrap();
+            !has_unfit_libc_headers(&dirs, &[&host_dir], &target, host_arch)
+        };
+
+        // Debian, with glibc for the target's architecture, or not.
+        let generic = ["usr/include/stdio.h", "usr/include/features.h"];
+        let debian = [&generic[..], &["usr/include/multiarch/gnu/stubs.h"]].concat();
+        let multiarch = "usr/include/multiarch";
+        assert!(fits(&debian, multiarch, AARCH64_GNU, "x86_64"));
+        assert!(!fits(&debian, multiarch, X86_64_MUSL, "x86_64"));
+        assert!(!fits(&debian, multiarch, NETBSD, "x86_64"));
+        assert!(fits(&generic, multiarch, AARCH64_GNU, "x86_64"));
+        assert!(fits(&generic, multiarch, AARCH64_MUSL, "x86_64"));
+
+        // Other distributions only have the headers for their architecture.
+        let glibc = [&generic[..], &["usr/include/gnu/stubs.h"]].concat();
+        assert!(!fits(&glibc, multiarch, AARCH64_GNU, "x86_64"));
+        assert!(!fits(&glibc, multiarch, X86_64_GNU, "aarch64"));
+        assert!(!fits(&glibc, multiarch, X86_64_MUSL, "x86_64"));
+        assert!(fits(&glibc, multiarch, I686_GNU, "x86_64"));
+        let musl = [&generic[..], &["usr/include/bits/alltypes.h"]].concat();
+        assert!(!fits(&musl, multiarch, AARCH64_MUSL, "x86_64"));
+        assert!(!fits(&musl, multiarch, X86_64_GNU, "x86_64"));
+        assert!(fits(&musl, multiarch, X86_64_MUSL, "x86_64"));
+
+        // Another OS, and no C library.
+        let other = ["usr/include/stdio.h"];
+        assert!(!fits(&other, multiarch, AARCH64_GNU, "x86_64"));
+        assert!(fits(&[], multiarch, AARCH64_GNU, "x86_64"));
+
+        // A sysroot comes first, a C++ library is none.
+        let sysroot = [&glibc[..], &["sysroot/stdio.h"]].concat();
+        assert!(fits(&sysroot, "sysroot", X86_64_MUSL, "x86_64"));
+        let cpp = [&glibc[..], &["usr/include/c++/v1/stdio.h"]].concat();
+        assert!(!fits(&cpp, "usr/include/c++/v1", X86_64_MUSL, "x86_64"));
+    }
 
     #[test]
     fn gnu_ar_response_file_escapes_paths() {
