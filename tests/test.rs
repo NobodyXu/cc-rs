@@ -5276,6 +5276,232 @@ fn rustc_linker_with_exe_suffix() {
     }
 }
 
+/// A test with only the given tools on `PATH`, and no prefix set.
+fn bare_metal_test(tools: &[&str]) -> Test {
+    let mut test = Test::new();
+    test.env.remove("CROSS_COMPILE");
+    test.env.remove("RUSTC_LINKER");
+    test.env.set("PATH", test.td.path());
+    for tool in tools {
+        test.shim(tool);
+    }
+    test
+}
+
+fn bare_metal_build(test: &Test, target: &str) -> cc::Build {
+    let mut build = test.gcc();
+    build
+        .target(target)
+        .host("x86_64-unknown-linux-gnu")
+        .env("PATH", test.td.path());
+    build
+}
+
+/// Without the GNU cross-compiler, a Clang that can compile for a bare-metal
+/// target is used.
+#[test]
+fn bare_metal_falls_back_to_clang() {
+    let test = bare_metal_test(&["clang", "clang++", "ar"]);
+    for (target, llvm_target, is_arm) in [
+        ("thumbv7em-none-eabihf", "thumbv7em-none-eabihf", true),
+        ("armv7r-none-eabi", "armv7r-none-eabi", true),
+        ("thumbv7em-nuttx-eabihf", "thumbv7em-none-eabihf", true),
+        ("riscv32imc-unknown-none-elf", "riscv32", false),
+        ("riscv64gc-unknown-none-elf", "riscv64", false),
+    ] {
+        for (cpp, name) in [(false, "clang"), (true, "clang++")] {
+            let mut build = bare_metal_build(&test, target);
+            build.cpp(cpp);
+            let compiler = build.try_get_compiler().unwrap();
+            assert_eq!(
+                compiler.path(),
+                test.td
+                    .path()
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                "{target}"
+            );
+            assert!(compiler.is_like_clang(), "{target}");
+            let has = |arg: &str| compiler.args().iter().any(|a| a == arg);
+            assert!(has(&format!("--target={llvm_target}")), "{target}");
+            // `arm-none-eabi-gcc` and rustc have small enums, Clang doesn't.
+            assert_eq!(has("-fshort-enums"), is_arm, "{target}");
+            assert_eq!(has("-mthumb"), target.starts_with("thumb"), "{target}");
+        }
+        assert_eq!(
+            bare_metal_build(&test, target).get_archiver().get_program(),
+            "ar",
+            "{target}"
+        );
+    }
+}
+
+/// Clang assumes no FPU for Armv7-R, and one with double precision for Armv8-M,
+/// so the fallback gets the FPU that GCC gets.
+#[test]
+fn bare_metal_clang_fallback_fpu() {
+    let test = bare_metal_test(&["clang"]);
+    for (target, fpu) in [
+        ("armv7r-none-eabihf", Some("-mfpu=vfpv3-d16")),
+        ("thumbv7r-none-eabihf", Some("-mfpu=vfpv3-d16")),
+        ("armebv7r-none-eabihf", Some("-mfpu=vfpv3-d16")),
+        ("thumbv8m.main-none-eabihf", Some("-mfpu=fpv5-sp-d16")),
+        ("thumbv8m.main-nuttx-eabihf", Some("-mfpu=fpv5-sp-d16")),
+        ("armv7r-none-eabi", None),
+        ("thumbv6m-none-eabi", None),
+    ] {
+        let compiler = bare_metal_build(&test, target).try_get_compiler().unwrap();
+        assert!(compiler.is_like_clang(), "{target}");
+        let found = compiler
+            .args()
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .find(|arg| arg.starts_with("-mfpu="));
+        assert_eq!(found, fpu, "{target}");
+    }
+}
+
+/// Without the GNU toolchain's `ar`, the one that comes with the Clang is used.
+#[test]
+fn bare_metal_clang_fallback_archiver() {
+    let target = "thumbv7em-none-eabi";
+    let llvm_tool = |test: &Test, tool: &str| {
+        test.td
+            .path()
+            .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX))
+    };
+
+    let mut test = bare_metal_test(&["clang", "llvm-ar", "llvm-ranlib", "ar"]);
+    let build = bare_metal_build(&test, target);
+    assert_eq!(
+        build.get_archiver().get_program(),
+        llvm_tool(&test, "llvm-ar")
+    );
+    assert_eq!(
+        build.get_ranlib().get_program(),
+        llvm_tool(&test, "llvm-ranlib")
+    );
+
+    // Not for a Clang that the user chose.
+    test.env.set("CC", "clang");
+    let build = bare_metal_build(&test, target);
+    assert_eq!(build.get_archiver().get_program(), "ar");
+}
+
+/// Apple's `ar` can't archive the objects, so without another archiver the
+/// error is better than a library that lacks them.
+#[test]
+fn bare_metal_clang_fallback_needs_other_archiver_on_apple() {
+    let is_clang = |tools: &[&str], ar: Option<&str>| {
+        let mut test = bare_metal_test(tools);
+        if let Some(ar) = ar {
+            test.env.set("AR", ar);
+        }
+        let compiler = bare_metal_build(&test, "thumbv7em-none-eabi")
+            .host("aarch64-apple-darwin")
+            .try_get_compiler()
+            .unwrap();
+        if !compiler.is_like_clang() {
+            assert_eq!(compiler.path(), std::path::Path::new("arm-none-eabi-gcc"));
+        }
+        compiler.is_like_clang()
+    };
+    assert!(!is_clang(&["clang", "ar"], None));
+    assert!(is_clang(&["clang", "ar", "llvm-ar"], None));
+    assert!(is_clang(&["clang", "ar", "arm-none-eabi-ar"], None));
+    assert!(is_clang(&["clang", "ar"], Some("my-ar")));
+}
+
+/// `--target` is a default flag, and without it Clang compiles for the host.
+#[test]
+fn bare_metal_no_clang_fallback_without_default_flags() {
+    let gcc = std::path::Path::new("arm-none-eabi-gcc");
+
+    let mut test = bare_metal_test(&["clang"]);
+    let mut build = bare_metal_build(&test, "thumbv7em-none-eabi");
+    build.no_default_flags(true);
+    assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
+
+    test.env.set("CRATE_CC_NO_DEFAULTS", "1");
+    let build = bare_metal_build(&test, "thumbv7em-none-eabi");
+    assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
+}
+
+/// Flags of the build come after `-fshort-enums`, so they can undo it.
+#[test]
+fn bare_metal_clang_fallback_enum_size_can_be_changed() {
+    let test = bare_metal_test(&["clang", "ar"]);
+    bare_metal_build(&test, "thumbv7em-none-eabi")
+        .flag("-fno-short-enums")
+        .file("foo.c")
+        .compile("foo");
+    test.cmd(0)
+        .must_have_in_order("-fshort-enums", "-fno-short-enums");
+}
+
+/// The compiler for a bare-metal target with only `tools` on `PATH`, after
+/// `set_up` has changed the environment that cc reads.
+#[track_caller]
+fn bare_metal_compiler(tools: &[&str], set_up: impl FnOnce(&mut Test)) -> std::path::PathBuf {
+    let mut test = bare_metal_test(tools);
+    set_up(&mut test);
+    bare_metal_build(&test, "thumbv7em-none-eabi")
+        .try_get_compiler()
+        .unwrap()
+        .path()
+        .to_owned()
+}
+
+#[test]
+fn bare_metal_prefers_gnu_compiler_to_clang() {
+    let gcc = std::path::Path::new("arm-none-eabi-gcc");
+    let tools = ["clang", "arm-none-eabi-gcc"];
+    assert_eq!(bare_metal_compiler(&tools, |_| {}), gcc);
+
+    // Only on the `PATH` from `Build::env`, which the compiler runs with.
+    let compiler = bare_metal_compiler(&tools, |test| {
+        test.env.set("PATH", test.td.path().join("empty"));
+    });
+    assert_eq!(compiler, gcc);
+}
+
+/// The user's choice is kept even if it isn't on `PATH`.
+#[test]
+fn bare_metal_keeps_chosen_compiler() {
+    for (key, value) in [
+        ("CROSS_COMPILE", "my-arm-"),
+        ("RUSTC_LINKER", "my-arm-gcc"),
+        ("CC", "my-arm-gcc"),
+    ] {
+        let compiler = bare_metal_compiler(&["clang"], |test| {
+            // `RUSTC_LINKER` is only for Cargo's target.
+            test.env.set("TARGET", "thumbv7em-none-eabi");
+            test.env.set(key, value);
+        });
+        assert_eq!(compiler, std::path::Path::new("my-arm-gcc"), "{key}");
+    }
+}
+
+/// If Clang can't stand in for the GNU cross-compiler, that is the one to name
+/// in the error.
+#[test]
+fn bare_metal_names_missing_gnu_compiler() {
+    let gcc = std::path::Path::new("arm-none-eabi-gcc");
+    assert_eq!(bare_metal_compiler(&["cc"], |_| {}), gcc);
+
+    let test = bare_metal_test(&["clang"]);
+    // Clang has no backend for the target.
+    let mut build = bare_metal_build(&test, "thumbv7em-none-eabi");
+    build.env("CC_SHIM_FAIL_IF_ARG", "--target=thumbv7em-none-eabi");
+    assert_eq!(build.try_get_compiler().unwrap().path(), gcc);
+
+    // Clang would need a sysroot.
+    let build = bare_metal_build(&test, "aarch64-unknown-linux-gnu");
+    assert_eq!(
+        build.try_get_compiler().unwrap().path(),
+        std::path::Path::new("aarch64-linux-gnu-gcc")
+    );
+}
+
 /// An empty `CROSS_COMPILE` is no prefix: the `RUSTC_LINKER` fallback still
 /// applies, and the compiler isn't `-gcc`.
 #[test]
@@ -5323,12 +5549,12 @@ fn rustc_linker_prefix_is_for_cargo_target() {
     let custom = ("custom-gcc".into(), "custom-ar".into());
 
     assert_eq!(tools(&test, "aarch64-unknown-linux-gnu"), custom);
-    let (compiler, archiver) = tools(&test, "thumbv7em-none-eabihf");
-    assert_eq!(compiler, std::path::Path::new("arm-none-eabi-gcc"));
+    let (compiler, archiver) = tools(&test, "riscv64gc-unknown-linux-gnu");
+    assert_eq!(compiler, std::path::Path::new("riscv64-linux-gnu-gcc"));
     assert_ne!(archiver, custom.1);
 
     test.env.set("CROSS_COMPILE", "custom-");
-    assert_eq!(tools(&test, "thumbv7em-none-eabihf"), custom);
+    assert_eq!(tools(&test, "riscv64gc-unknown-linux-gnu"), custom);
 }
 
 /// For a cross target, cc runs `<prefix>-ar --version` to pick the archiver,
