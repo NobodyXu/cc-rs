@@ -144,6 +144,8 @@ pub struct Tool {
     pub(crate) family: ToolFamily,
     pub(crate) cuda: bool,
     pub(crate) has_internal_target_arg: bool,
+    /// Whether this is the clang-cl that cc uses because it found no `cl.exe`.
+    pub(crate) stands_in_for_cl: bool,
 }
 
 impl Tool {
@@ -202,6 +204,7 @@ impl Tool {
             family,
             cuda: false,
             has_internal_target_arg: false,
+            stands_in_for_cl: false,
         }
     }
 
@@ -456,6 +459,7 @@ impl Tool {
             family,
             cuda: false,
             has_internal_target_arg: false,
+            stands_in_for_cl: false,
         }
     }
 

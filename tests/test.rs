@@ -7389,6 +7389,15 @@ fn clang_cl_stands_in_for_missing_cl() {
     });
     assert_eq!(no_target, "cc");
 
+    // With linker-plugin LTO `clang` is preferred, if there is one.
+    let lto: &dyn Fn(&mut Test, &mut cc::Build) = &|test, _| {
+        test.env.set("TARGET", "x86_64-pc-windows-msvc");
+        test.env
+            .set("CARGO_ENCODED_RUSTFLAGS", "-Clinker-plugin-lto");
+    };
+    assert_eq!(compiler(&["cc", "clang-cl", "clang"], lto), "clang");
+    assert_eq!(compiler(&["cc", "clang-cl"], lto), "clang-cl");
+
     // A `cl.exe` is preferred.
     let (test, cl_exe) = msvc_prefer_clang_cl_env::test_with_cl_exe();
     test.shim("clang-cl");
@@ -7400,4 +7409,40 @@ fn clang_cl_stands_in_for_missing_cl() {
         .unwrap();
     assert_eq!(compiler.path(), cl_exe);
     assert_ne!(compiler.path(), Path::new("clang-cl"));
+}
+
+/// Without the MSVC headers, say how to get them if clang-cl was not chosen.
+#[cfg(not(windows))]
+#[test]
+fn clang_cl_without_cl_missing_header_hint() {
+    use std::sync::Arc;
+
+    for (chosen, error, expected) in [
+        (false, "fatal error: 'stdio.h' file not found", true),
+        (false, "error: expected expression", false),
+        (true, "fatal error: 'stdio.h' file not found", false),
+    ] {
+        let test = Test::new();
+        test.shim("clang-cl").shim("llvm-lib");
+        let messages = Arc::new(CrossCompileLog::default());
+        let mut build = test.gcc();
+        build
+            .target("x86_64-pc-windows-msvc")
+            .host("x86_64-unknown-linux-gnu")
+            .file("bad.c")
+            .cargo_metadata(false)
+            .message_logger(Some(messages.clone()))
+            .env("PATH", test.td.path())
+            .env("CC_SHIM_FAIL_IF_ARG", "bad.c")
+            .env("CC_SHIM_FAILURE_STDERR", format!("bad.c(1,10): {error}\n"));
+        if chosen {
+            build.compiler(test.td.path().join("clang-cl"));
+        }
+        assert!(build.try_compile_intermediates().is_err());
+        let log = messages.0.lock().unwrap();
+        let hints = log
+            .iter()
+            .filter(|(_, text)| text.contains("found no `cl.exe`"));
+        assert_eq!(hints.count(), usize::from(expected), "{error}: {log:?}");
+    }
 }

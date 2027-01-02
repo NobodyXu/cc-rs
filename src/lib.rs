@@ -325,9 +325,10 @@
 //!    the path of another `clang-cl.exe` to select it explicitly. Keep the MSVC
 //!    tools and SDK installed for their headers and libraries.
 //!
-//! By default, `cc` looks for Microsoft's `cl.exe`, and uses `clang-cl` only if
-//! there is none. Installing Clang does not change that choice. To prefer `clang-cl.exe`, set this in PowerShell before
-//! starting the build or application that uses `cc`:
+//! By default, `cc` looks for Microsoft's `cl.exe`, and uses it even if Clang is
+//! installed too. Only if there is no `cl.exe`, it uses `clang-cl.exe`. To prefer
+//! `clang-cl.exe`, set this in PowerShell before starting the build or
+//! application that uses `cc`:
 //!
 //! ```powershell
 //! $env:CC_PREFER_CLANG_CL_OVER_MSVC = "1"
@@ -2997,6 +2998,7 @@ impl Build {
         // Only actual compilations get this context. Detection commands
         // and archivers retain the original output configuration.
         let mut cargo_output = self.cargo_output.clone();
+        cargo_output.clang_cl_stands_in_for_cl = compiler.stands_in_for_cl;
         if !self.cuda && self.get_is_cross_compile().unwrap_or(false) {
             let target = self.get_raw_target()?;
             let family = if compiler.is_like_clang() {
@@ -5299,7 +5301,8 @@ impl Build {
         } else {
             // Other hosts use `cc`, which works if it is Clang, but GCC can't
             // compile for MSVC.
-            if self.prefer_clang() {
+            let clang = if self.cpp { "clang++" } else { "clang" };
+            if self.prefer_clang() && self.which(Path::new(clang), None).is_some() {
                 return None;
             }
             if let Some(cc) = self.which(Path::new(traditional), None) {
@@ -5316,8 +5319,11 @@ impl Build {
             return None;
         }
 
-        self.find_msvc_tools_find_tool(target, "clang-cl.exe")
-            .or_else(|| self.which(Path::new("clang-cl"), None).map(new_tool))
+        let mut clang_cl = self
+            .find_msvc_tools_find_tool(target, "clang-cl.exe")
+            .or_else(|| self.which(Path::new("clang-cl"), None).map(new_tool))?;
+        clang_cl.stands_in_for_cl = true;
+        Some(clang_cl)
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
