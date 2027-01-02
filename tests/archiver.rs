@@ -22,6 +22,9 @@ fn ar_env() {
 fn various() {
     let mut env = support::GlobalEnv::lock();
     env.remove("AR");
+    // With a clang compiler, such as `CC=clang` in CI, cc takes the `llvm-ar`
+    // that comes with it, so check the default archiver with GCC.
+    env.set("CC", "gcc");
 
     let ar = get_ar_for_target("x86_64-unknown-linux-gnu");
     assert_eq!(ar, "ar");
@@ -31,6 +34,7 @@ fn various() {
 
     let ar = get_ar_for_target("riscv64gc-unknown-openbsd");
     assert_eq!(ar, "ar");
+    env.remove("CC");
 
     let ar = get_ar_for_target("i686-wrs-vxworks");
     assert_eq!(ar, "wr-ar");
@@ -53,8 +57,14 @@ fn various() {
     );
 
     let ar = get_ar_for_target("riscv64-linux-android");
-    // If `llvm-ar` is not available on the system, this will fall back to `$target-ar` (e.g., `riscv64-linux-android-ar` in this case)
-    assert!(ar == "llvm-ar" || ar == "riscv64-linux-android-ar");
+    assert!(
+        // On Windows cc runs the NDK's `clang` itself, and takes the `llvm-ar` next to it, an absolute path.
+        ar.ends_with(&maybe_exe("llvm-ar"))
+        // Otherwise `llvm-ar` is found on `PATH`.
+        || ar == "llvm-ar"
+        // If `llvm-ar` is not available on the system, this will fall back to `$target-ar` (e.g., `riscv64-linux-android-ar` in this case)
+        || ar == "riscv64-linux-android-ar"
+    );
 }
 
 fn get_ar_for_target(target: &'static str) -> String {
