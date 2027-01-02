@@ -7,7 +7,8 @@ use std::{
     ffi::OsStr,
     fmt,
     hash::{Hash, Hasher},
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
 };
 
@@ -83,6 +84,8 @@ struct EnvSnapshotInner {
     /// `CARGO_ENCODED_RUSTFLAGS` from `vars`, parsed on first use, or `None`
     /// if it is not set.
     rustc_codegen_flags: OnceLock<Result<Option<RustcCodegenFlags>, Error>>,
+    /// See [`EnvSnapshot::rustc_tools_dir`], worked out on first use.
+    rustc_tools_dir: OnceLock<Option<PathBuf>>,
 }
 
 impl EnvSnapshot {
@@ -96,6 +99,7 @@ impl EnvSnapshot {
             vars,
             cargo_target: TargetInfoParser::default(),
             rustc_codegen_flags: OnceLock::new(),
+            rustc_tools_dir: OnceLock::new(),
         }))
     }
 
@@ -173,6 +177,41 @@ impl EnvSnapshot {
             .as_ref()
             .map(Option::as_ref)
             .map_err(Error::clone)
+    }
+
+    /// The folder of the tools that come with the `rustc` Cargo builds with
+    /// (`RUSTC`): `lib/rustlib/<HOST>/bin` in its sysroot, where rustup's
+    /// `llvm-tools` component installs `llvm-ar` and other LLVM tools.
+    ///
+    /// `None` if `RUSTC` or `HOST` isn't set, as outside a build script, if
+    /// `RUSTC --print sysroot` fails, or if the folder doesn't exist, as with a
+    /// `rustc` that doesn't come from rustup.
+    pub(crate) fn rustc_tools_dir(&self) -> Option<&Path> {
+        self.0
+            .rustc_tools_dir
+            .get_or_init(|| {
+                let rustc = self.get(OsStr::new("RUSTC"))?;
+                let host = self.get_cargo_var("HOST").ok()?;
+                let mut cmd = Command::new(rustc);
+                self.apply(&mut cmd);
+                let output = cmd
+                    .args(["--print", "sysroot"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                let sysroot = std::str::from_utf8(&output.stdout).ok()?.trim();
+                let dir = Path::new(sysroot)
+                    .join("lib")
+                    .join("rustlib")
+                    .join(host)
+                    .join("bin");
+                (!sysroot.is_empty() && dir.is_dir()).then_some(dir)
+            })
+            .as_deref()
     }
 
     /// Make `cmd` run in this environment rather than the current one.
@@ -349,5 +388,17 @@ mod tests {
     fn snapshot_debug_hides_values() {
         let debug = format!("{:?}", snapshot(&[("CC_TEST_SECRET", "hunter2")]));
         assert!(!debug.contains("hunter2"), "{debug}");
+    }
+
+    #[test]
+    fn no_rustc_tools_dir_without_a_working_rustc() {
+        let host = ("HOST", "x86_64-unknown-linux-gnu");
+        for vars in [
+            &[host][..],
+            &[("RUSTC", "cc-test-no-such-rustc"), host],
+            &[("RUSTC", "cc-test-no-such-rustc")],
+        ] {
+            assert_eq!(snapshot(vars).rustc_tools_dir(), None, "{vars:?}");
+        }
     }
 }
