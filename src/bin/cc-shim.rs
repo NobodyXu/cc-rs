@@ -37,6 +37,10 @@ const OUT_FILES: &str = "CC_SHIM_OUT_FILES";
 /// test can answer that probe without changing what the others see.
 const STDOUT: &str = "CC_SHIM_STDOUT";
 
+/// Don't answer where the compiler looks for system headers, if set. The answer
+/// is that it does so nowhere otherwise.
+const NO_INCLUDE_DIRS: &str = "CC_SHIM_NO_INCLUDE_DIRS";
+
 /// Create the file this invocation should record its arguments in, if any.
 ///
 /// With the `parallel` feature several compile commands start at once and look
@@ -132,6 +136,11 @@ fn main() -> ExitCode {
     // commands run in and reaches the shim on purpose. A test can still answer
     // one class of probe with `CC_SHIM_STDOUT`.
     if args.iter().any(|a| a.as_str() == "-E") {
+        // With `-v`, cc asks where Clang looks for system headers.
+        if args.iter().any(|a| a.as_str() == "-v") && env::var_os(NO_INCLUDE_DIRS).is_none() {
+            eprintln!("#include <...> search starts here:\nEnd of search list.");
+            return ExitCode::SUCCESS;
+        }
         if let Some(stdout) = env::var_os(STDOUT) {
             print!("{}", stdout.to_string_lossy());
             return ExitCode::SUCCESS;

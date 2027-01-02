@@ -144,6 +144,9 @@ pub struct Tool {
     pub(crate) family: ToolFamily,
     pub(crate) cuda: bool,
     pub(crate) has_internal_target_arg: bool,
+    /// The name of the cross-compiler that cc looked for, if this is the Clang
+    /// it chose because that one is missing.
+    pub(crate) fallback_for: Option<Arc<str>>,
 }
 
 impl Tool {
@@ -202,6 +205,7 @@ impl Tool {
             family,
             cuda: false,
             has_internal_target_arg: false,
+            fallback_for: None,
         }
     }
 
@@ -456,6 +460,7 @@ impl Tool {
             family,
             cuda: false,
             has_internal_target_arg: false,
+            fallback_for: None,
         }
     }
 

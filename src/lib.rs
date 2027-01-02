@@ -128,7 +128,13 @@
 //!   such as `arm-linux-gnueabi-gcc`. This variable sets that prefix, for
 //!   example `arm-linux-gnueabi-`. If it isn't set, a `RUSTC_LINKER` from Cargo
 //!   that ends in `-gcc` (or `-gcc.exe` on Windows) gives the prefix instead,
-//!   when compiling for Cargo's `TARGET`.
+//!   when compiling for Cargo's `TARGET`. If neither gives one, and the GCC that
+//!   `cc` would use for the target, such as `aarch64-linux-gnu-gcc`, isn't on
+//!   `PATH`, `cc` uses `clang` (or `clang++`) if that can compile for the
+//!   target, unless the default flags are disabled. Code that includes headers
+//!   of the target's C library then needs a sysroot, for example with
+//!   `--sysroot` in `CFLAGS`. On an Apple host this also needs `llvm-ar`, or
+//!   `AR`.
 //! * `CRATE_CC_NO_DEFAULTS` - the default compiler flags may cause conflicts in
 //!   some cross compiling scenarios. Setting this variable
 //!   will disable the generation of default compiler
@@ -630,6 +636,8 @@ struct BuildCache {
     /// The SDK versions `xcrun` gave, or `None` if it failed.
     apple_sdk_version_cache: RwLock<VecMap<AppleSdkKey, Option<Arc<str>>>>,
     cached_compiler_family: RwLock<CompilerFamilyLookupCache>,
+    /// Where Clang looks for system headers, or `None` if it didn't say.
+    clang_include_dirs_cache: RwLock<VecMap<IncludeDirsKey, Option<Arc<[PathBuf]>>>>,
     cached_uses_libcxx: RwLock<CppStdlibLookupCache>,
     emitted_cpp_link_stdlibs: Mutex<Vec<Box<str>>>,
     /// The variables `cargo:rerun-if-env-changed` was printed for.
@@ -649,6 +657,15 @@ struct BuildCache {
 #[derive(Debug, PartialEq)]
 struct AppleSdkKey {
     sdk: &'static str,
+    inherited: EnvSnapshot,
+    explicit: Box<EnvVars>,
+}
+
+/// Key of the cache for where Clang looks for system headers.
+#[derive(Debug, PartialEq)]
+struct IncludeDirsKey {
+    clang: Box<Path>,
+    args: Box<[OsString]>,
     inherited: EnvSnapshot,
     explicit: Box<EnvVars>,
 }
@@ -3000,7 +3017,9 @@ impl Build {
         if !self.cuda && self.get_is_cross_compile().unwrap_or(false) {
             let target = self.get_raw_target()?;
             let family = if compiler.is_like_clang() {
-                Some(CrossCompiler::Clang)
+                Some(CrossCompiler::Clang {
+                    fallback_for: compiler.fallback_for.clone(),
+                })
             } else if compiler.is_like_gnu() {
                 Some(CrossCompiler::Gnu {
                     arm: self.get_target()?.arch == "arm",
@@ -3325,9 +3344,7 @@ impl Build {
                 .push((OsStr::new("LC_ALL").into(), OsStr::new("C").into()));
         }
 
-        // Disable default flag generation via `no_default_flags` or environment variable
-        let no_defaults = self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS");
-        if !no_defaults {
+        if !self.has_no_default_flags() {
             self.add_default_flags(&mut cmd, &target, opt_level, &mut flag_support_key)?;
         }
 
@@ -3481,6 +3498,12 @@ impl Build {
         Ok(cmd)
     }
 
+    /// Whether default flag generation is disabled, via `no_default_flags` or
+    /// the environment variable.
+    fn has_no_default_flags(&self) -> bool {
+        self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS")
+    }
+
     /// The architecture flags GCC gets for Arm targets, by how the target's
     /// architecture starts, and the lowest common denominator FPU of their
     /// `eabihf` variants. The first match wins.
@@ -3508,6 +3531,17 @@ impl Build {
         ("armv8r", &["-march=armv8-r"], Some("-mfpu=fp-armv8")),
         ("thumbv8r", &["-march=armv8-r"], Some("-mfpu=fp-armv8")),
     ];
+
+    /// The FPU flag that GCC gets for an Arm target, if it is an `eabihf` one.
+    fn gnu_arm_fpu(target: &TargetInfo<'_>) -> Option<&'static str> {
+        if target.abi != "eabihf" {
+            return None;
+        }
+        let (_, _, fpu) = Self::GNU_ARM_ARCHS
+            .iter()
+            .find(|(prefix, ..)| target.full_arch.starts_with(prefix))?;
+        *fpu
+    }
 
     fn add_default_flags(
         &self,
@@ -3935,14 +3969,14 @@ impl Build {
                 if target.full_arch.starts_with("thumb") {
                     cmd.push_arg_str("-mthumb");
                 }
-                for (prefix, flags, eabihf_fpu) in Self::GNU_ARM_ARCHS {
+                for (prefix, flags, _) in Self::GNU_ARM_ARCHS {
                     if target.full_arch.starts_with(prefix) {
                         cmd.push_args(flags);
-                        if let (Some(fpu), "eabihf") = (eabihf_fpu, target.abi) {
-                            cmd.push_arg_str(fpu);
-                        }
                         break;
                     }
+                }
+                if let Some(fpu) = Self::gnu_arm_fpu(target) {
+                    cmd.push_arg_str(fpu);
                 }
 
                 // The name of a custom target, such as `riscv-kernel`, may say nothing
@@ -5041,6 +5075,7 @@ impl Build {
         let tool = match tool_opt {
             Some(t) => t,
             None => {
+                let mut missing_compiler = None;
                 let compiler: PathBuf = if cfg!(windows) && target.os == "windows" {
                     if target.env == "msvc" {
                         msvc.into()
@@ -5078,13 +5113,20 @@ impl Build {
                     // See for details: https://github.com/rust-lang/cc-rs/pull/1319
                     if self.cpp { "q++" } else { "qcc" }.into()
                 } else if self.get_is_cross_compile()? {
-                    let prefix = self.prefix_for_target(raw_target);
-                    match prefix {
-                        Some(prefix) => {
-                            let cc = if target.abi == "llvm" { clang } else { gnu };
-                            format!("{prefix}-{cc}").into()
+                    let cc = if target.abi == "llvm" { clang } else { gnu };
+                    if let Some(prefix) = self.prefix_from_env() {
+                        format!("{prefix}-{cc}").into()
+                    } else if let Some(prefix) = self.known_prefix(raw_target) {
+                        let prefixed = format!("{prefix}-{cc}");
+                        match self.cross_clang_fallback(prefix, &prefixed, clang, target) {
+                            Some(clang) => {
+                                missing_compiler = Some(prefixed.into());
+                                clang
+                            }
+                            None => prefixed.into(),
                         }
-                        None => default.into(),
+                    } else {
+                        default.into()
                     }
                 } else {
                     default.into()
@@ -5097,6 +5139,10 @@ impl Build {
                     &self.cargo_output,
                     out_dir,
                 );
+                if missing_compiler.is_some() {
+                    t.fallback_for = missing_compiler;
+                    Self::add_cross_clang_fallback_flags(&mut t, target);
+                }
                 self.apply_rustc_wrapper_fallback(&mut t);
                 t
             }
@@ -5266,6 +5312,187 @@ impl Build {
         }
 
         Ok(tool)
+    }
+
+    /// The `clang` (or `clang++`) on `PATH`, if it can stand in for `missing`,
+    /// the cross-compiler that cc knows for `target`.
+    ///
+    /// It can if that compiler isn't on `PATH`, and this Clang was built with a
+    /// backend for the target, which Apple's isn't for RISC-V. It also needs
+    /// `--target`, one of the default flags, to not compile for the host, and
+    /// an archiver that knows the target's object files. It may lack the
+    /// target's C library, which not all code needs, but must not use the
+    /// host's headers if they don't fit the target.
+    fn cross_clang_fallback(
+        &self,
+        prefix: &str,
+        missing: &str,
+        clang: &str,
+        target: &TargetInfo<'_>,
+    ) -> Option<PathBuf> {
+        if self.cuda
+            || self.has_no_default_flags()
+            || self.which(Path::new(missing), None).is_some()
+        {
+            return None;
+        }
+
+        let clang = Tool::new(
+            self.which(Path::new(clang), None)?,
+            &self.env,
+            &self.build_cache.cached_compiler_family,
+            &self.cargo_output,
+            self.get_out_dir().ok(),
+        );
+        // The check compiles for `target`, so it fails without the backend.
+        let works = clang.is_like_clang()
+            && self
+                .is_flag_supported_inner(OsStr::new("-fshort-enums"), &clang, target, &mut None)
+                .unwrap_or(false);
+        if !works || self.uses_unfit_libc_headers(&clang, target) {
+            return None;
+        }
+
+        // Apple's `ar` leaves object files that aren't Mach-O out of the
+        // library, so linking would fail with undefined symbols.
+        let host_is_apple = self
+            .get_host()
+            .map_or(false, |host| host.contains("-apple-"));
+        if host_is_apple
+            && self.archiver.is_none()
+            && self.env_tool("AR").is_none()
+            && self
+                .which(Path::new(&format!("{prefix}-ar")), None)
+                .is_none()
+            && self.find_llvm_tool_next_to(&clang, "llvm-ar").is_none()
+        {
+            return None;
+        }
+        Some(clang.path)
+    }
+
+    /// Flags for a Clang from [`Build::cross_clang_fallback`], where it has
+    /// other defaults for `target` than rustc and the GNU cross-compiler.
+    fn add_cross_clang_fallback_flags(clang: &mut Tool, target: &TargetInfo<'_>) {
+        match target.arch {
+            "arm" => {
+                // Like rustc, `arm-none-eabi-gcc` makes enums as small as their
+                // values allow, but Clang makes them as large as `int`, as all
+                // of them do on Linux.
+                if matches!(target.os, "none" | "nuttx") {
+                    clang.push_arg_str("-fshort-enums");
+                }
+                // Clang assumes no FPU for Armv7-R, and then passes floats in
+                // core registers despite `eabihf`. For Armv8-M Mainline it
+                // assumes one with double precision, which not all cores have.
+                if let Some(fpu) = Self::gnu_arm_fpu(target) {
+                    clang.push_arg_str(fpu);
+                }
+                if matches!(target.os, "linux" | "netbsd") {
+                    let is_hard_float = target.abi == "eabihf";
+                    if target.full_arch.contains("v7") {
+                        // The LLVM target of some only says `arm`.
+                        clang.push_arg_str("-march=armv7-a");
+                        if target.full_arch.contains("neon") {
+                            clang.push_arg_str("-mfpu=neon");
+                        } else if is_hard_float {
+                            clang.push_arg_str("-mfpu=vfpv3-d16");
+                        }
+                    } else if target.full_arch == "arm" && target.os == "linux" {
+                        // Clang takes Armv5, or Armv7 on Debian and Ubuntu.
+                        clang.push_arg_str("-march=armv6");
+                        if is_hard_float {
+                            clang.push_arg_str("-mfpu=vfp");
+                        }
+                    }
+                }
+                // Clang makes Arm instructions for targets such as `thumbv7r`
+                // otherwise.
+                if target.full_arch.starts_with("thumb") {
+                    clang.push_arg_str("-mthumb");
+                }
+            }
+            // rustc passes floats in core registers for these.
+            "mips" if target.env == "musl" => clang.push_arg_str("-msoft-float"),
+            "powerpc" if target.abi == "spe" => clang.push_arg_str("-mspe"),
+            _ => {}
+        }
+    }
+
+    /// Whether `clang` would take headers of the host's C library that don't fit
+    /// `target`, or may do so.
+    ///
+    /// For example, for `x86_64-unknown-linux-musl` it takes glibc's without an
+    /// error, but their types and functions may not be the ones of musl.
+    fn uses_unfit_libc_headers(&self, clang: &Tool, target: &TargetInfo<'_>) -> bool {
+        // Clang takes no headers from there for a target without an OS.
+        if matches!(target.os, "none" | "nuttx") {
+            return false;
+        }
+        let Ok(raw_target) = self.get_raw_target() else {
+            return true;
+        };
+        // The flags of this build may set a sysroot.
+        let clang_target = target.llvm_target(raw_target, None);
+        let mut args: Vec<OsString> = vec![format!("--target={clang_target}").into()];
+        let Ok(flags) = self.envflags(if self.cpp { "CXXFLAGS" } else { "CFLAGS" }) else {
+            return true;
+        };
+        args.extend(flags.into_iter().flatten().map(OsString::from));
+        args.extend(self.flags.iter().map(OsString::from));
+        let (Some(dirs), Some(host_dirs), Ok(host)) = (
+            self.clang_include_dirs(clang, args),
+            self.clang_include_dirs(clang, Vec::new()),
+            self.get_host(),
+        ) else {
+            return true;
+        };
+        let host_arch = TargetInfo::from_rustc_target(host).map_or("", |host| host.arch);
+        has_unfit_libc_headers(&dirs, &host_dirs, target, host_arch)
+    }
+
+    /// The directories where `clang` looks for system headers with `args`.
+    fn clang_include_dirs(&self, clang: &Tool, mut args: Vec<OsString>) -> Option<Arc<[PathBuf]>> {
+        // `-v` prints the directories, even if preprocessing fails.
+        let language = if self.cpp { "c++" } else { "c" };
+        args.extend(["-v", "-E", "-x", language, "-"].map(OsString::from));
+
+        let key = IncludeDirsKey {
+            clang: clang.path.as_path().into(),
+            args: args.into(),
+            inherited: self.env.inherited().clone(),
+            explicit: self.env.explicit.clone().into_boxed_slice(),
+        };
+        let cache = &self.build_cache.clang_include_dirs_cache;
+        if let Some(dirs) = cache.unpoisoned_read().get(&key) {
+            return dirs.clone();
+        }
+        let output = self
+            .cmd(&clang.path)
+            .args(&*key.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .ok()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dirs: Option<Arc<[PathBuf]>> = stderr
+            .split_once("#include <...> search starts here:")
+            .and_then(|(_, rest)| rest.split_once("End of search list."))
+            .map(|(dirs, _)| {
+                let dirs = dirs.lines().map(str::trim).filter(|dir| !dir.is_empty());
+                dirs.map(PathBuf::from).collect()
+            });
+        cache.unpoisoned_write().insert(key, dirs.clone());
+        dirs
+    }
+
+    /// `llvm-ar` or `llvm-ranlib` for `tool`, from the Clang that cc uses
+    /// because the GNU toolchain is missing. The host's `ar` may be missing too,
+    /// or not know the target's object files.
+    fn llvm_tool_of_clang_fallback(&self, tool: &str) -> Option<PathBuf> {
+        let compiler = self.get_base_compiler().ok()?;
+        compiler.fallback_for.as_ref()?;
+        self.find_llvm_tool_next_to(&compiler, &format!("llvm-{tool}"))
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
@@ -5722,9 +5949,13 @@ impl Build {
                                         .ok()?;
                                     status.success().then_some(target_p)
                                 })
-                                .next()
-                                .unwrap_or_else(|| tool.to_string());
-                            name = chosen.into();
+                                .next();
+                            name = match chosen {
+                                Some(chosen) => chosen.into(),
+                                None => self
+                                    .llvm_tool_of_clang_fallback(tool)
+                                    .unwrap_or_else(|| tool.into()),
+                            };
                             self.cmd(&name)
                         }
                         None => {
@@ -5919,6 +6150,13 @@ impl Build {
 
     // FIXME: Use parsed target instead of raw target.
     fn prefix_for_target(&self, target: &str) -> Option<Cow<'static, str>> {
+        self.prefix_from_env()
+            .map(Cow::Owned)
+            .or_else(|| self.known_prefix(target).map(Cow::Borrowed))
+    }
+
+    /// The GNU toolchain prefix that the user chose.
+    fn prefix_from_env(&self) -> Option<String> {
         // CROSS_COMPILE is of the form: "arm-linux-gnueabi-"
         self.get_env("CROSS_COMPILE")
             .map(|s| s.to_string_lossy().trim_end_matches('-').to_owned())
@@ -5926,7 +6164,6 @@ impl Build {
             // exports, means no prefix, not the prefix `""`: `-gcc` is no
             // compiler, and the fallbacks below still apply.
             .filter(|prefix| !prefix.is_empty())
-            .map(Cow::Owned)
             .or_else(|| {
                 // Put aside RUSTC_LINKER's prefix to be used as second choice, after CROSS_COMPILE.
                 // It is the linker for Cargo's `TARGET`, so other targets don't use it.
@@ -5941,21 +6178,23 @@ impl Build {
                     } else {
                         tool == "gcc"
                     };
-                    is_gcc.then(|| Cow::Owned(prefix.to_owned()))
+                    is_gcc.then(|| prefix.to_owned())
                 })
             })
-            .or_else(|| {
-                if let Some(prefix) = lookup_sorted(Self::GNU_PREFIXES, target) {
-                    return Some(Cow::Borrowed(prefix));
-                }
-                for (candidate, prefixes) in Self::GNU_PREFIX_CANDIDATES {
-                    if *candidate == target {
-                        // explicit None if not found, so caller knows to fall back
-                        return self.find_working_gnu_prefix(prefixes).map(Cow::Borrowed);
-                    }
-                }
-                None
-            })
+    }
+
+    /// The GNU toolchain prefix that `target` usually has.
+    fn known_prefix(&self, target: &str) -> Option<&'static str> {
+        if let Some(prefix) = lookup_sorted(Self::GNU_PREFIXES, target) {
+            return Some(prefix);
+        }
+        for (candidate, prefixes) in Self::GNU_PREFIX_CANDIDATES {
+            if *candidate == target {
+                // explicit None if not found, so caller knows to fall back
+                return self.find_working_gnu_prefix(prefixes);
+            }
+        }
+        None
     }
 
     /// Some platforms have multiple, compatible, canonical prefixes. Look through
@@ -6663,11 +6902,17 @@ impl Build {
     }
 
     /// Find the LLVM tool `tool`, such as `llvm-lib`, that comes with
-    /// `compiler` if it is clang-cl: on its program search path, or next to it.
+    /// `compiler` if it is clang-cl.
     fn find_llvm_tool_next_to_clang_cl(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
         if !compiler.is_like_clang_cl() {
             return None;
         }
+        self.find_llvm_tool_next_to(compiler, tool)
+    }
+
+    /// Find the LLVM tool `tool` that comes with the Clang `compiler`: on its
+    /// program search path, or next to it.
+    fn find_llvm_tool_next_to(&self, compiler: &Tool, tool: &str) -> Option<PathBuf> {
         self.search_programs(&compiler.path, Path::new(tool), &self.cargo_output)
             .or_else(|| {
                 let mut path = self.which(&compiler.path, None)?;
@@ -7201,6 +7446,43 @@ impl AsmFileExt {
     }
 }
 
+/// Whether a Clang that looks for system headers in `dirs` finds those of a C
+/// library that doesn't fit `target`. It looks in `host_dirs` for the host.
+fn has_unfit_libc_headers(
+    dirs: &[PathBuf],
+    host_dirs: &[PathBuf],
+    target: &TargetInfo<'_>,
+    host_arch: &str,
+) -> bool {
+    // Each of these is made for one architecture. Only the C library has them,
+    // unlike `stdio.h`, for which there can be wrappers in other directories.
+    let arch_header = dirs.iter().find_map(|dir| {
+        [("gnu", "gnu/stubs.h"), ("musl", "bits/alltypes.h")]
+            .iter()
+            .find(|(_, header)| dir.join(header).is_file())
+            .map(|(libc, _)| (dir, *libc))
+    });
+    if let Some((dir, libc)) = arch_header {
+        // Debian has these headers in a directory for each architecture, and
+        // Clang looks in the one of the target. Others have only those of the
+        // host. On x86_64, glibc's can also be for x86.
+        let fits_arch = !host_dirs.contains(dir)
+            || target.arch == host_arch
+            || (libc == "gnu" && target.arch == "x86" && host_arch == "x86_64");
+        return !(target.os == "linux" && target.env == libc && fits_arch);
+    }
+
+    // On Debian, without the ones for the target, including a header is an error.
+    // But if the host's C library isn't glibc or musl, which have `features.h`,
+    // the host has another OS. The C++ library has a `stdio.h` too.
+    let is_cpp = |dir: &Path| dir.components().any(|part| part.as_os_str() == "c++");
+    let host_has = |header: &str| {
+        dirs.iter()
+            .any(|dir| host_dirs.contains(dir) && !is_cpp(dir) && dir.join(header).is_file())
+    };
+    host_has("stdio.h") && !host_has("features.h")
+}
+
 fn check_exe(exe: PathBuf) -> Option<PathBuf> {
     if exe.is_file() {
         return Some(exe);
@@ -7223,6 +7505,95 @@ fn check_exe(exe: PathBuf) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clang_needs_libc_headers_for_target() {
+        const AARCH64_GNU: &str = "aarch64-unknown-linux-gnu";
+        const AARCH64_MUSL: &str = "aarch64-unknown-linux-musl";
+        const I686_GNU: &str = "i686-unknown-linux-gnu";
+        const X86_64_GNU: &str = "x86_64-unknown-linux-gnu";
+        const X86_64_MUSL: &str = "x86_64-unknown-linux-musl";
+        const NETBSD: &str = "x86_64-unknown-netbsd";
+
+        let temp = ::tempfile::tempdir().unwrap();
+        // Whether the headers in `files` fit `target`. Clang looks for it in
+        // `dir` and then `usr/include`, and for the host in `host_dir` and then
+        // `usr/include`.
+        let fits = |files: &[&str], dir: &str, host_dir: &str, target: &str, host_arch: &str| {
+            let root = temp.path().join("root");
+            let _ = fs::remove_dir_all(&root);
+            for file in files {
+                let file = root.join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "").unwrap();
+            }
+            let dirs = |first: &str| [root.join(first), root.join("usr/include")];
+            let target = TargetInfo::from_rustc_target(target).unwrap();
+            !has_unfit_libc_headers(&dirs(dir), &dirs(host_dir), &target, host_arch)
+        };
+
+        // Debian on x86_64, which may have glibc for other architectures.
+        let generic = ["usr/include/stdio.h", "usr/include/features.h"];
+        let (x86_64, aarch64) = (
+            "usr/include/x86_64-linux-gnu",
+            "usr/include/aarch64-linux-gnu",
+        );
+        let cross_gcc = "usr/aarch64-linux-gnu/include";
+        let debian = [&generic[..], &["usr/include/x86_64-linux-gnu/gnu/stubs.h"]].concat();
+        assert!(fits(&debian, aarch64, x86_64, AARCH64_GNU, "x86_64"));
+        assert!(fits(&debian, aarch64, x86_64, AARCH64_MUSL, "x86_64"));
+        assert!(!fits(&debian, x86_64, x86_64, X86_64_MUSL, "x86_64"));
+        assert!(!fits(&debian, x86_64, x86_64, NETBSD, "x86_64"));
+        for (dir, stubs) in [
+            (aarch64, "usr/include/aarch64-linux-gnu/gnu/stubs.h"),
+            (cross_gcc, "usr/aarch64-linux-gnu/include/gnu/stubs.h"),
+        ] {
+            let files = [&debian[..], &[stubs]].concat();
+            assert!(fits(&files, dir, x86_64, AARCH64_GNU, "x86_64"));
+            assert!(!fits(&files, dir, x86_64, AARCH64_MUSL, "x86_64"));
+        }
+
+        // Other distributions only have the headers for their architecture.
+        let none = "none";
+        let glibc = [&generic[..], &["usr/include/gnu/stubs.h"]].concat();
+        assert!(!fits(&glibc, none, none, AARCH64_GNU, "x86_64"));
+        assert!(!fits(&glibc, none, none, X86_64_GNU, "aarch64"));
+        assert!(!fits(&glibc, none, none, X86_64_MUSL, "x86_64"));
+        assert!(fits(&glibc, none, none, I686_GNU, "x86_64"));
+        let musl = [
+            &generic[..],
+            &["usr/include/bits/alltypes.h", "usr/include/fortify/stdio.h"],
+        ]
+        .concat();
+        for dir in [none, "usr/include/fortify"] {
+            assert!(!fits(&musl, dir, dir, AARCH64_MUSL, "x86_64"));
+            assert!(!fits(&musl, none, dir, X86_64_GNU, "x86_64"));
+            assert!(fits(&musl, dir, dir, X86_64_MUSL, "x86_64"));
+        }
+        // NixOS has them elsewhere.
+        let nix = [
+            "nix/glibc/stdio.h",
+            "nix/glibc/features.h",
+            "nix/glibc/gnu/stubs.h",
+        ];
+        let nix_dir = "nix/glibc";
+        assert!(!fits(&nix, nix_dir, nix_dir, X86_64_MUSL, "x86_64"));
+        assert!(!fits(&nix, nix_dir, nix_dir, X86_64_GNU, "aarch64"));
+
+        // Another OS, and no C library.
+        let other = ["usr/include/stdio.h"];
+        assert!(!fits(&other, none, none, AARCH64_GNU, "x86_64"));
+        assert!(fits(&[], none, none, AARCH64_GNU, "x86_64"));
+        let cpp = ["usr/include/c++/v1/stdio.h"];
+        let cpp_dir = "usr/include/c++/v1";
+        assert!(fits(&cpp, cpp_dir, cpp_dir, AARCH64_GNU, "x86_64"));
+
+        // Clang looks in a sysroot before the host's directories, if at all.
+        let sysroot = [&glibc[..], &["sysroot/stdio.h", "sysroot/bits/alltypes.h"]].concat();
+        assert!(fits(&sysroot, "sysroot", none, X86_64_MUSL, "x86_64"));
+        assert!(fits(&sysroot, "sysroot", none, AARCH64_MUSL, "x86_64"));
+        assert!(!fits(&sysroot, "sysroot", none, AARCH64_GNU, "x86_64"));
+    }
 
     #[test]
     fn gnu_ar_response_file_escapes_paths() {

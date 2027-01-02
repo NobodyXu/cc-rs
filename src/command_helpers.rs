@@ -40,10 +40,15 @@ pub(crate) struct CargoOutput {
     capture_stderr: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum CrossCompiler {
-    Clang,
-    Gnu { arm: bool },
+    Clang {
+        /// The missing cross-compiler that Clang stands in for.
+        fallback_for: Option<Arc<str>>,
+    },
+    Gnu {
+        arm: bool,
+    },
 }
 
 enum FailureHint {
@@ -250,13 +255,23 @@ impl StderrForwarder {
 
     /// Report at most one hint for a failed compilation, even if several options were rejected.
     pub(crate) fn print_failure_hint(&self) {
-        let Some((target, _)) = &self.cargo_output.cross_compile_target else {
+        let Some((target, compiler)) = &self.cargo_output.cross_compile_target else {
             return;
         };
         match self.failure_hint {
-            Some(FailureHint::MissingHeader) => self.cargo_output.print_warning(&format_args!(
-                "when cross-compiling for {target}, check that the target C library headers are available and that the compiler's sysroot and include paths point to them. Even a complete sysroot may not provide this header"
-            )),
+            Some(FailureHint::MissingHeader) => {
+                self.cargo_output.print_warning(&format_args!(
+                    "when cross-compiling for {target}, check that the target C library headers are available and that the compiler's sysroot and include paths point to them. Even a complete sysroot may not provide this header"
+                ));
+                if let CrossCompiler::Clang {
+                    fallback_for: Some(missing),
+                } = compiler
+                {
+                    self.cargo_output.print_warning(&format_args!(
+                        "cc used Clang because `{missing}`, which usually comes with these headers, isn't on `PATH`"
+                    ));
+                }
+            }
             Some(FailureHint::ArmOption) => self.cargo_output.print_warning(&format_args!(
                 "when cross-compiling for {target}, check that the selected C or C++ compiler targets 32-bit Arm. A host compiler may not recognize Arm options"
             )),
@@ -282,7 +297,7 @@ impl StderrForwarder {
 
         let mut forward = |line: &[u8]| {
             if self.failure_hint.is_none() {
-                self.failure_hint = match self.cargo_output.cross_compile_target {
+                self.failure_hint = match &self.cargo_output.cross_compile_target {
                     Some((_, CrossCompiler::Gnu { arm: true }))
                         if unrecognized_arm_option(line, cmd) =>
                     {
@@ -452,7 +467,7 @@ fn unrecognized_arm_option(line: &[u8], cmd: &Command) -> bool {
 
 // Recognize Clang and GCC diagnostics for standard headers, not source excerpts or
 // arbitrary missing project headers. Other compiler formats need their own evidence.
-fn missing_target_header(line: &[u8], compiler: CrossCompiler) -> bool {
+fn missing_target_header(line: &[u8], compiler: &CrossCompiler) -> bool {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let Ok(line) = std::str::from_utf8(line) else {
         return false;
@@ -469,7 +484,7 @@ fn missing_target_header(line: &[u8], compiler: CrossCompiler) -> bool {
         return false;
     };
     let header = match compiler {
-        CrossCompiler::Clang => diagnostic
+        CrossCompiler::Clang { .. } => diagnostic
             .strip_prefix('\'')
             .and_then(|s| s.strip_suffix("' file not found")),
         CrossCompiler::Gnu { .. } => diagnostic.strip_suffix(": No such file or directory"),

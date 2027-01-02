@@ -27,7 +27,8 @@ fn various() {
     assert_eq!(ar, "ar");
 
     let ar = get_ar_for_target("x86_64-unknown-linux-musl");
-    assert_eq!(ar, "ar");
+    // Without `x86_64-linux-musl-gcc`, cc may use Clang and the `llvm-ar` next to it.
+    assert!(ar == "ar" || ar.ends_with(&maybe_exe("llvm-ar")), "{ar}");
 
     let ar = get_ar_for_target("riscv64gc-unknown-openbsd");
     assert_eq!(ar, "ar");
