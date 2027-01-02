@@ -7337,9 +7337,10 @@ fn cross_compile_gnu_arm_hint() {
     }
 }
 
-/// Without the host's `cc`, or its GCC for MinGW, `clang` from `PATH` is used.
+/// Without the host's `cc`, `gcc` or else `clang` from `PATH` is used. Without
+/// the GCC for MinGW it is `clang`.
 #[test]
-fn clang_stands_in_for_missing_host_compiler() {
+fn gcc_or_clang_stands_in_for_missing_host_compiler() {
     let linux = "x86_64-unknown-linux-gnu";
     let mingw = "x86_64-pc-windows-gnu";
     let exe = std::env::consts::EXE_SUFFIX;
@@ -7352,18 +7353,24 @@ fn clang_stands_in_for_missing_host_compiler() {
         let compiler = test
             .gcc()
             .target(target)
-            .host(target)
+            // The MSVC toolchain of Rust can compile for MinGW too.
+            .host(if target == mingw {
+                "x86_64-pc-windows-msvc"
+            } else {
+                target
+            })
             .cpp(cpp)
             .no_default_flags(no_defaults)
             .env("PATH", test.td.path())
             .try_get_compiler()
             .unwrap();
         let name = compiler.path().file_name().unwrap().to_str().unwrap();
-        assert_eq!(
-            compiler.path().is_absolute(),
-            name.starts_with("clang"),
-            "{compiler:?}"
-        );
+        let usual = match target {
+            _ if target == mingw => "gcc.exe",
+            _ if cpp => "c++",
+            _ => "cc",
+        };
+        assert_eq!(compiler.path().is_absolute(), name != usual, "{compiler:?}");
         assert_eq!(compiler.is_like_clang(), name.starts_with("clang"));
         name.to_owned()
     };
@@ -7374,7 +7381,11 @@ fn clang_stands_in_for_missing_host_compiler() {
     }
     let clang = compiler(&["clang", "clang++"], linux, true, false);
     assert_eq!(clang, format!("clang++{exe}"));
-    assert_eq!(compiler(&["cc", "clang"], linux, false, false), "cc");
+    let gcc = compiler(&["gcc", "clang"], linux, false, false);
+    assert_eq!(gcc, format!("gcc{exe}"));
+    let gcc = compiler(&["g++", "clang++"], linux, true, false);
+    assert_eq!(gcc, format!("g++{exe}"));
+    assert_eq!(compiler(&["cc", "gcc", "clang"], linux, false, false), "cc");
     // The error names the usual compiler.
     assert_eq!(compiler(&[], linux, false, false), "cc");
     assert_eq!(compiler(&["clang"], linux, true, false), "c++");
@@ -7390,10 +7401,10 @@ fn clang_stands_in_for_missing_host_compiler() {
     }
 }
 
-/// When cross-compiling, Clang may take the host's headers without an error. And
-/// nvcc finds its own host compiler with `ccbin(false)`.
+/// When cross-compiling, GCC and Clang may take the host's headers without an
+/// error. And nvcc finds its own host compiler with `ccbin(false)`.
 #[test]
-fn clang_does_not_stand_in_for_cross_compiler_or_nvcc_host() {
+fn nothing_stands_in_for_cross_compiler_or_nvcc_host() {
     let build = |test: &Test, target: &str| {
         let mut build = test.gcc();
         build
@@ -7405,10 +7416,6 @@ fn clang_does_not_stand_in_for_cross_compiler_or_nvcc_host() {
     let mut test = Test::new();
     test.shim("clang").shim("clang++").shim("nvcc");
     test.env.set("PATH", test.td.path().join("empty"));
-    for target in ["x86_64-unknown-freebsd", "x86_64-unknown-none"] {
-        let compiler = build(&test, target).try_get_compiler().unwrap();
-        assert_eq!(compiler.path(), std::path::Path::new("cc"), "{target}");
-    }
 
     for ccbin in [false, true] {
         let compiler = build(&test, "x86_64-unknown-linux-gnu")
@@ -7417,6 +7424,12 @@ fn clang_does_not_stand_in_for_cross_compiler_or_nvcc_host() {
             .try_get_compiler()
             .unwrap();
         assert_eq!(compiler.is_like_clang(), ccbin, "{compiler:?}");
+    }
+
+    test.shim("gcc");
+    for target in ["x86_64-unknown-freebsd", "x86_64-unknown-none"] {
+        let compiler = build(&test, target).try_get_compiler().unwrap();
+        assert_eq!(compiler.path(), std::path::Path::new("cc"), "{target}");
     }
 }
 

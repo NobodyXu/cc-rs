@@ -291,7 +291,8 @@
 //!
 //! * Unix platforms require `cc` to be the C compiler. This can be found by
 //!   installing cc/clang on Linux distributions and Xcode on macOS, for example.
-//!   Without a `cc`, `clang` from `PATH` is used.
+//!   Without a `cc`, `gcc` or else `clang` from `PATH` is used, unless
+//!   cross-compiling.
 //! * Windows platforms targeting MSVC (e.g. your target name ends in `-msvc`)
 //!   need the MSVC build tools and a Windows SDK. See [Windows setup](#windows-msvc-and-clang-cl)
 //!   for installation, compiler selection and troubleshooting.
@@ -5090,7 +5091,8 @@ impl Build {
                 } else {
                     default.into()
                 };
-                let compiler = self.clang_if_missing(compiler, gnu, traditional, clang, target);
+                let compiler =
+                    self.replace_missing_host_compiler(compiler, gnu, traditional, clang, target);
 
                 let mut t = Tool::new(
                     compiler,
@@ -5270,9 +5272,9 @@ impl Build {
         Ok(tool)
     }
 
-    /// `compiler`, or the `clang` (or `clang++`) on `PATH` if `compiler` is the
+    /// `compiler`, or the GCC or else the Clang on `PATH` if `compiler` is the
     /// `cc` (or `c++`) of the host, or its GCC, and isn't on `PATH`.
-    fn clang_if_missing(
+    fn replace_missing_host_compiler(
         &self,
         compiler: PathBuf,
         gnu: &str,
@@ -5291,7 +5293,7 @@ impl Build {
             // `--target`, which is one of the default flags.
             !self.no_default_flags && !self.get_env_boolean("CRATE_CC_NO_DEFAULTS")
         } else {
-            // For another target, Clang may take the headers of the host, which
+            // For another target, they may take the headers of the host, which
             // don't fit it, without an error.
             !self.get_is_cross_compile().unwrap_or(true)
         };
@@ -5300,8 +5302,11 @@ impl Build {
         if !usable || (self.cuda && !self.ccbin) {
             return compiler;
         }
-        // If Clang is missing too, the error names the usual compiler.
-        self.which(Path::new(clang), None).unwrap_or(compiler)
+        // `cc` is mostly GCC where there is one. If both are missing too, the
+        // error names the usual compiler.
+        self.which(Path::new(gnu), None)
+            .or_else(|| self.which(Path::new(clang), None))
+            .unwrap_or(compiler)
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
