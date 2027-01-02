@@ -35,6 +35,8 @@ pub(crate) struct CargoOutput {
     /// fails. Passed to the logger with a failed command.
     is_detection_cmd: bool,
     pub(crate) cross_compile_target: Option<(Arc<str>, CrossCompiler)>,
+    /// Whether the compiler is the clang-cl that cc uses without a `cl.exe`.
+    pub(crate) clang_cl_stands_in_for_cl: bool,
     checked_dbg_var: Arc<AtomicBool>,
     #[cfg(feature = "parallel")]
     capture_stderr: bool,
@@ -47,6 +49,7 @@ pub(crate) enum CrossCompiler {
 }
 
 enum FailureHint {
+    MissingMsvcHeader,
     MissingHeader,
     ArmOption,
 }
@@ -77,6 +80,7 @@ impl CargoOutput {
             logger: None,
             is_detection_cmd: false,
             cross_compile_target: None,
+            clang_cl_stands_in_for_cl: false,
             checked_dbg_var: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "parallel")]
             capture_stderr: false,
@@ -250,6 +254,10 @@ impl StderrForwarder {
 
     /// Report at most one hint for a failed compilation, even if several options were rejected.
     pub(crate) fn print_failure_hint(&self) {
+        if let Some(FailureHint::MissingMsvcHeader) = self.failure_hint {
+            self.cargo_output.print_warning(&"cc used clang-cl because it found no `cl.exe`. The headers of the C library and of Windows come with the MSVC build tools and the Windows SDK (see https://docs.rs/cc/latest/cc/#compile-time-requirements for help)");
+            return;
+        }
         let Some((target, _)) = &self.cargo_output.cross_compile_target else {
             return;
         };
@@ -260,7 +268,7 @@ impl StderrForwarder {
             Some(FailureHint::ArmOption) => self.cargo_output.print_warning(&format_args!(
                 "when cross-compiling for {target}, check that the selected C or C++ compiler targets 32-bit Arm. A host compiler may not recognize Arm options"
             )),
-            None => {}
+            Some(FailureHint::MissingMsvcHeader) | None => {}
         }
     }
 
@@ -283,6 +291,12 @@ impl StderrForwarder {
         let mut forward = |line: &[u8]| {
             if self.failure_hint.is_none() {
                 self.failure_hint = match self.cargo_output.cross_compile_target {
+                    _ if self.cargo_output.clang_cl_stands_in_for_cl => {
+                        let line = String::from_utf8_lossy(line);
+                        (line.contains(": fatal error: '")
+                            && line.trim_end().ends_with("' file not found"))
+                        .then_some(FailureHint::MissingMsvcHeader)
+                    }
                     Some((_, CrossCompiler::Gnu { arm: true }))
                         if unrecognized_arm_option(line, cmd) =>
                     {
