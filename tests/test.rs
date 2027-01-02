@@ -7390,6 +7390,36 @@ fn clang_stands_in_for_missing_host_compiler() {
     }
 }
 
+/// When cross-compiling, Clang may take the host's headers without an error. And
+/// nvcc finds its own host compiler with `ccbin(false)`.
+#[test]
+fn clang_does_not_stand_in_for_cross_compiler_or_nvcc_host() {
+    let build = |test: &Test, target: &str| {
+        let mut build = test.gcc();
+        build
+            .target(target)
+            .host("x86_64-unknown-linux-gnu")
+            .env("PATH", test.td.path());
+        build
+    };
+    let mut test = Test::new();
+    test.shim("clang").shim("clang++").shim("nvcc");
+    test.env.set("PATH", test.td.path().join("empty"));
+    for target in ["x86_64-unknown-freebsd", "x86_64-unknown-none"] {
+        let compiler = build(&test, target).try_get_compiler().unwrap();
+        assert_eq!(compiler.path(), std::path::Path::new("cc"), "{target}");
+    }
+
+    for ccbin in [false, true] {
+        let compiler = build(&test, "x86_64-unknown-linux-gnu")
+            .cuda(true)
+            .ccbin(ccbin)
+            .try_get_compiler()
+            .unwrap();
+        assert_eq!(compiler.is_like_clang(), ccbin, "{compiler:?}");
+    }
+}
+
 /// Only the host's `cc` is replaced, not the compiler that the user chose.
 #[test]
 fn clang_does_not_replace_chosen_compiler() {

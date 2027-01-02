@@ -5286,13 +5286,18 @@ impl Build {
         if !is_host_compiler || self.which(&compiler, None).is_some() {
             return compiler;
         }
-        // Clang may compile for another target by default. On Windows that is
-        // MSVC, so MinGW needs `--target` too, which is one of the default flags.
-        let needs_target_flag =
-            target.os == "windows" || self.get_is_cross_compile().unwrap_or(true);
-        if needs_target_flag
-            && (self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS"))
-        {
+        let usable = if cfg!(windows) && target.os == "windows" {
+            // On Windows, Clang compiles for MSVC by default, so MinGW needs
+            // `--target`, which is one of the default flags.
+            !self.no_default_flags && !self.get_env_boolean("CRATE_CC_NO_DEFAULTS")
+        } else {
+            // For another target, Clang may take the headers of the host, which
+            // don't fit it, without an error.
+            !self.get_is_cross_compile().unwrap_or(true)
+        };
+        // With `ccbin(false)` nvcc looks for its host compiler itself, which may
+        // be a GCC.
+        if !usable || (self.cuda && !self.ccbin) {
             return compiler;
         }
         // If Clang is missing too, the error names the usual compiler.
