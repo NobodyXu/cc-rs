@@ -291,11 +291,13 @@
 //!
 //! * Unix platforms require `cc` to be the C compiler. This can be found by
 //!   installing cc/clang on Linux distributions and Xcode on macOS, for example.
+//!   Without a `cc`, `gcc` or else `clang` from `PATH` is used, unless
+//!   cross-compiling.
 //! * Windows platforms targeting MSVC (e.g. your target name ends in `-msvc`)
 //!   need the MSVC build tools and a Windows SDK. See [Windows setup](#windows-msvc-and-clang-cl)
 //!   for installation, compiler selection and troubleshooting.
 //! * Windows platforms targeting MinGW (e.g. your target name ends in `-gnu`)
-//!   require `cc` to be available in `PATH`. We recommend the
+//!   require `gcc`, or else `clang`, to be available in `PATH`. We recommend the
 //!   [MinGW-w64](https://www.mingw-w64.org/) distribution.
 //!   You may also acquire it via
 //!   [MSYS2](https://www.msys2.org/), as explained [here][msys2-help].  Make sure
@@ -5089,6 +5091,8 @@ impl Build {
                 } else {
                     default.into()
                 };
+                let compiler =
+                    self.replace_missing_host_compiler(compiler, gnu, traditional, clang, target);
 
                 let mut t = Tool::new(
                     compiler,
@@ -5266,6 +5270,43 @@ impl Build {
         }
 
         Ok(tool)
+    }
+
+    /// `compiler`, or the GCC or else the Clang on `PATH` if `compiler` is the
+    /// `cc` (or `c++`) of the host, or its GCC, and isn't on `PATH`.
+    fn replace_missing_host_compiler(
+        &self,
+        compiler: PathBuf,
+        gnu: &str,
+        traditional: &str,
+        clang: &str,
+        target: &TargetInfo<'_>,
+    ) -> PathBuf {
+        // Other names are of compilers for a certain target.
+        let is_host_compiler =
+            compiler == Path::new(traditional) || compiler.with_extension("") == Path::new(gnu);
+        if !is_host_compiler || self.which(&compiler, None).is_some() {
+            return compiler;
+        }
+        let usable = if cfg!(windows) && target.os == "windows" {
+            // On Windows, Clang compiles for MSVC by default, so MinGW needs
+            // `--target`, which is one of the default flags.
+            !self.no_default_flags && !self.get_env_boolean("CRATE_CC_NO_DEFAULTS")
+        } else {
+            // For another target, they may take the headers of the host, which
+            // don't fit it, without an error.
+            !self.get_is_cross_compile().unwrap_or(true)
+        };
+        // With `ccbin(false)` nvcc looks for its host compiler itself, which may
+        // be a GCC.
+        if !usable || (self.cuda && !self.ccbin) {
+            return compiler;
+        }
+        // `cc` is mostly GCC where there is one. If both are missing too, the
+        // error names the usual compiler.
+        self.which(Path::new(gnu), None)
+            .or_else(|| self.which(Path::new(clang), None))
+            .unwrap_or(compiler)
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
