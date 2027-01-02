@@ -5429,23 +5429,30 @@ impl Build {
         if matches!(target.os, "none" | "nuttx") {
             return false;
         }
-        let (Some(dirs), Ok(host)) = (self.clang_include_dirs(clang, target), self.get_host())
-        else {
+        let Ok(raw_target) = self.get_raw_target() else {
+            return true;
+        };
+        // The flags of this build may set a sysroot.
+        let clang_target = target.llvm_target(raw_target, None);
+        let mut args: Vec<OsString> = vec![format!("--target={clang_target}").into()];
+        let Ok(flags) = self.envflags(if self.cpp { "CXXFLAGS" } else { "CFLAGS" }) else {
+            return true;
+        };
+        args.extend(flags.into_iter().flatten().map(OsString::from));
+        args.extend(self.flags.iter().map(OsString::from));
+        let (Some(dirs), Some(host_dirs), Ok(host)) = (
+            self.clang_include_dirs(clang, args),
+            self.clang_include_dirs(clang, Vec::new()),
+            self.get_host(),
+        ) else {
             return true;
         };
         let host_arch = TargetInfo::from_rustc_target(host).map_or("", |host| host.arch);
-        let host_dirs = ["/usr/include", "/usr/local/include", "/include"];
-        has_unfit_libc_headers(&dirs, &host_dirs.map(Path::new), target, host_arch)
+        has_unfit_libc_headers(&dirs, &host_dirs, target, host_arch)
     }
 
-    /// The directories where `clang` looks for system headers for `target`, with
-    /// the flags of this build, as they may set a sysroot.
-    fn clang_include_dirs(&self, clang: &Tool, target: &TargetInfo<'_>) -> Option<Arc<[PathBuf]>> {
-        let clang_target = target.llvm_target(self.get_raw_target().ok()?, None);
-        let mut args: Vec<OsString> = vec![format!("--target={clang_target}").into()];
-        let flags = self.envflags(if self.cpp { "CXXFLAGS" } else { "CFLAGS" });
-        args.extend(flags.ok()?.into_iter().flatten().map(OsString::from));
-        args.extend(self.flags.iter().map(OsString::from));
+    /// The directories where `clang` looks for system headers with `args`.
+    fn clang_include_dirs(&self, clang: &Tool, mut args: Vec<OsString>) -> Option<Arc<[PathBuf]>> {
         // `-v` prints the directories, even if preprocessing fails.
         let language = if self.cpp { "c++" } else { "c" };
         args.extend(["-v", "-E", "-x", language, "-"].map(OsString::from));
@@ -7439,49 +7446,41 @@ impl AsmFileExt {
     }
 }
 
-/// Whether a Clang that looks for system headers in `dirs` finds those of the
-/// host's C library, in one of `host_dirs`, although they don't fit `target`.
-///
-/// Headers from elsewhere are from a sysroot, and so for the target.
+/// Whether a Clang that looks for system headers in `dirs` finds those of a C
+/// library that doesn't fit `target`. It looks in `host_dirs` for the host.
 fn has_unfit_libc_headers(
     dirs: &[PathBuf],
-    host_dirs: &[&Path],
+    host_dirs: &[PathBuf],
     target: &TargetInfo<'_>,
     host_arch: &str,
 ) -> bool {
-    // The C++ library has a `stdio.h` too, which includes the one of the C
-    // library.
-    let is_cpp = |dir: &Path| dir.components().any(|part| part.as_os_str() == "c++");
-    let has_stdio = |dir: &&PathBuf| !is_cpp(dir) && dir.join("stdio.h").is_file();
-    let Some(libc_dir) = dirs.iter().find(has_stdio) else {
-        return false;
-    };
-    if !host_dirs.contains(&libc_dir.as_path()) {
-        return false;
-    }
-
-    // These are made for one architecture.
+    // Each of these is made for one architecture. Only the C library has them,
+    // unlike `stdio.h`, for which there can be wrappers in other directories.
     let arch_header = dirs.iter().find_map(|dir| {
         [("gnu", "gnu/stubs.h"), ("musl", "bits/alltypes.h")]
             .iter()
             .find(|(_, header)| dir.join(header).is_file())
             .map(|(libc, _)| (dir, *libc))
     });
-    match arch_header {
-        Some((dir, libc)) => {
-            // Debian has these headers in a directory for each architecture, and
-            // Clang looks in the one of the target. Others have only those of
-            // the host. On x86_64, glibc's can also be for x86.
-            let fits_arch = dir != libc_dir
-                || target.arch == host_arch
-                || (libc == "gnu" && target.arch == "x86" && host_arch == "x86_64");
-            !(target.os == "linux" && target.env == libc && fits_arch)
-        }
-        // On Debian, without the ones for the target, including a header is an
-        // error. But if this isn't glibc or musl, which have `features.h`, the
-        // host has another OS.
-        None => !libc_dir.join("features.h").is_file(),
+    if let Some((dir, libc)) = arch_header {
+        // Debian has these headers in a directory for each architecture, and
+        // Clang looks in the one of the target. Others have only those of the
+        // host. On x86_64, glibc's can also be for x86.
+        let fits_arch = !host_dirs.contains(dir)
+            || target.arch == host_arch
+            || (libc == "gnu" && target.arch == "x86" && host_arch == "x86_64");
+        return !(target.os == "linux" && target.env == libc && fits_arch);
     }
+
+    // On Debian, without the ones for the target, including a header is an error.
+    // But if the host's C library isn't glibc or musl, which have `features.h`,
+    // the host has another OS. The C++ library has a `stdio.h` too.
+    let is_cpp = |dir: &Path| dir.components().any(|part| part.as_os_str() == "c++");
+    let host_has = |header: &str| {
+        dirs.iter()
+            .any(|dir| host_dirs.contains(dir) && !is_cpp(dir) && dir.join(header).is_file())
+    };
+    host_has("stdio.h") && !host_has("features.h")
 }
 
 fn check_exe(exe: PathBuf) -> Option<PathBuf> {
@@ -7517,9 +7516,10 @@ mod tests {
         const NETBSD: &str = "x86_64-unknown-netbsd";
 
         let temp = ::tempfile::tempdir().unwrap();
-        // Whether the headers in `usr/include` of the host, and those in the
-        // other directories where Clang looks for `target`, fit it.
-        let fits = |files: &[&str], other_dir: &str, target: &str, host_arch: &str| {
+        // Whether the headers in `files` fit `target`. Clang looks for it in
+        // `dir` and then `usr/include`, and for the host in `host_dir` and then
+        // `usr/include`.
+        let fits = |files: &[&str], dir: &str, host_dir: &str, target: &str, host_arch: &str| {
             let root = temp.path().join("root");
             let _ = fs::remove_dir_all(&root);
             for file in files {
@@ -7527,43 +7527,72 @@ mod tests {
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 fs::write(file, "").unwrap();
             }
-            let host_dir = root.join("usr/include");
-            let dirs = [root.join(other_dir), host_dir.clone()];
+            let dirs = |first: &str| [root.join(first), root.join("usr/include")];
             let target = TargetInfo::from_rustc_target(target).unwrap();
-            !has_unfit_libc_headers(&dirs, &[&host_dir], &target, host_arch)
+            !has_unfit_libc_headers(&dirs(dir), &dirs(host_dir), &target, host_arch)
         };
 
-        // Debian, with glibc for the target's architecture, or not.
+        // Debian on x86_64, which may have glibc for other architectures.
         let generic = ["usr/include/stdio.h", "usr/include/features.h"];
-        let debian = [&generic[..], &["usr/include/multiarch/gnu/stubs.h"]].concat();
-        let multiarch = "usr/include/multiarch";
-        assert!(fits(&debian, multiarch, AARCH64_GNU, "x86_64"));
-        assert!(!fits(&debian, multiarch, X86_64_MUSL, "x86_64"));
-        assert!(!fits(&debian, multiarch, NETBSD, "x86_64"));
-        assert!(fits(&generic, multiarch, AARCH64_GNU, "x86_64"));
-        assert!(fits(&generic, multiarch, AARCH64_MUSL, "x86_64"));
+        let (x86_64, aarch64) = (
+            "usr/include/x86_64-linux-gnu",
+            "usr/include/aarch64-linux-gnu",
+        );
+        let cross_gcc = "usr/aarch64-linux-gnu/include";
+        let debian = [&generic[..], &["usr/include/x86_64-linux-gnu/gnu/stubs.h"]].concat();
+        assert!(fits(&debian, aarch64, x86_64, AARCH64_GNU, "x86_64"));
+        assert!(fits(&debian, aarch64, x86_64, AARCH64_MUSL, "x86_64"));
+        assert!(!fits(&debian, x86_64, x86_64, X86_64_MUSL, "x86_64"));
+        assert!(!fits(&debian, x86_64, x86_64, NETBSD, "x86_64"));
+        for (dir, stubs) in [
+            (aarch64, "usr/include/aarch64-linux-gnu/gnu/stubs.h"),
+            (cross_gcc, "usr/aarch64-linux-gnu/include/gnu/stubs.h"),
+        ] {
+            let files = [&debian[..], &[stubs]].concat();
+            assert!(fits(&files, dir, x86_64, AARCH64_GNU, "x86_64"));
+            assert!(!fits(&files, dir, x86_64, AARCH64_MUSL, "x86_64"));
+        }
 
         // Other distributions only have the headers for their architecture.
+        let none = "none";
         let glibc = [&generic[..], &["usr/include/gnu/stubs.h"]].concat();
-        assert!(!fits(&glibc, multiarch, AARCH64_GNU, "x86_64"));
-        assert!(!fits(&glibc, multiarch, X86_64_GNU, "aarch64"));
-        assert!(!fits(&glibc, multiarch, X86_64_MUSL, "x86_64"));
-        assert!(fits(&glibc, multiarch, I686_GNU, "x86_64"));
-        let musl = [&generic[..], &["usr/include/bits/alltypes.h"]].concat();
-        assert!(!fits(&musl, multiarch, AARCH64_MUSL, "x86_64"));
-        assert!(!fits(&musl, multiarch, X86_64_GNU, "x86_64"));
-        assert!(fits(&musl, multiarch, X86_64_MUSL, "x86_64"));
+        assert!(!fits(&glibc, none, none, AARCH64_GNU, "x86_64"));
+        assert!(!fits(&glibc, none, none, X86_64_GNU, "aarch64"));
+        assert!(!fits(&glibc, none, none, X86_64_MUSL, "x86_64"));
+        assert!(fits(&glibc, none, none, I686_GNU, "x86_64"));
+        let musl = [
+            &generic[..],
+            &["usr/include/bits/alltypes.h", "usr/include/fortify/stdio.h"],
+        ]
+        .concat();
+        for dir in [none, "usr/include/fortify"] {
+            assert!(!fits(&musl, dir, dir, AARCH64_MUSL, "x86_64"));
+            assert!(!fits(&musl, none, dir, X86_64_GNU, "x86_64"));
+            assert!(fits(&musl, dir, dir, X86_64_MUSL, "x86_64"));
+        }
+        // NixOS has them elsewhere.
+        let nix = [
+            "nix/glibc/stdio.h",
+            "nix/glibc/features.h",
+            "nix/glibc/gnu/stubs.h",
+        ];
+        let nix_dir = "nix/glibc";
+        assert!(!fits(&nix, nix_dir, nix_dir, X86_64_MUSL, "x86_64"));
+        assert!(!fits(&nix, nix_dir, nix_dir, X86_64_GNU, "aarch64"));
 
         // Another OS, and no C library.
         let other = ["usr/include/stdio.h"];
-        assert!(!fits(&other, multiarch, AARCH64_GNU, "x86_64"));
-        assert!(fits(&[], multiarch, AARCH64_GNU, "x86_64"));
+        assert!(!fits(&other, none, none, AARCH64_GNU, "x86_64"));
+        assert!(fits(&[], none, none, AARCH64_GNU, "x86_64"));
+        let cpp = ["usr/include/c++/v1/stdio.h"];
+        let cpp_dir = "usr/include/c++/v1";
+        assert!(fits(&cpp, cpp_dir, cpp_dir, AARCH64_GNU, "x86_64"));
 
-        // A sysroot comes first, a C++ library is none.
-        let sysroot = [&glibc[..], &["sysroot/stdio.h"]].concat();
-        assert!(fits(&sysroot, "sysroot", X86_64_MUSL, "x86_64"));
-        let cpp = [&glibc[..], &["usr/include/c++/v1/stdio.h"]].concat();
-        assert!(!fits(&cpp, "usr/include/c++/v1", X86_64_MUSL, "x86_64"));
+        // Clang looks in a sysroot before the host's directories, if at all.
+        let sysroot = [&glibc[..], &["sysroot/stdio.h", "sysroot/bits/alltypes.h"]].concat();
+        assert!(fits(&sysroot, "sysroot", none, X86_64_MUSL, "x86_64"));
+        assert!(fits(&sysroot, "sysroot", none, AARCH64_MUSL, "x86_64"));
+        assert!(!fits(&sysroot, "sysroot", none, AARCH64_GNU, "x86_64"));
     }
 
     #[test]
