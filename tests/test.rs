@@ -7336,3 +7336,70 @@ fn cross_compile_gnu_arm_hint() {
         }
     }
 }
+
+/// Without the host's `cc`, or its GCC for MinGW, `clang` from `PATH` is used.
+#[test]
+fn clang_stands_in_for_missing_host_compiler() {
+    let linux = "x86_64-unknown-linux-gnu";
+    let mingw = "x86_64-pc-windows-gnu";
+    let exe = std::env::consts::EXE_SUFFIX;
+    let compiler = |tools: &[&str], target: &str, cpp: bool, no_defaults: bool| {
+        let mut test = Test::new();
+        test.env.set("PATH", test.td.path().join("empty"));
+        for tool in tools {
+            test.shim(tool);
+        }
+        let compiler = test
+            .gcc()
+            .target(target)
+            .host(target)
+            .cpp(cpp)
+            .no_default_flags(no_defaults)
+            .env("PATH", test.td.path())
+            .try_get_compiler()
+            .unwrap();
+        let name = compiler.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            compiler.path().is_absolute(),
+            name.starts_with("clang"),
+            "{compiler:?}"
+        );
+        assert_eq!(compiler.is_like_clang(), name.starts_with("clang"));
+        name.to_owned()
+    };
+
+    for no_defaults in [false, true] {
+        let clang = compiler(&["clang", "clang++"], linux, false, no_defaults);
+        assert_eq!(clang, format!("clang{exe}"));
+    }
+    let clang = compiler(&["clang", "clang++"], linux, true, false);
+    assert_eq!(clang, format!("clang++{exe}"));
+    assert_eq!(compiler(&["cc", "clang"], linux, false, false), "cc");
+    // The error names the usual compiler.
+    assert_eq!(compiler(&[], linux, false, false), "cc");
+    assert_eq!(compiler(&["clang"], linux, true, false), "c++");
+
+    if cfg!(windows) {
+        let clang = compiler(&["clang"], mingw, false, false);
+        assert_eq!(clang, "clang.exe");
+        let gcc = compiler(&["gcc", "clang"], mingw, false, false);
+        assert_eq!(gcc, "gcc.exe");
+        // Without `--target` Clang compiles for MSVC.
+        let gcc = compiler(&["clang"], mingw, false, true);
+        assert_eq!(gcc, "gcc.exe");
+    }
+}
+
+/// Only the host's `cc` is replaced, not the compiler that the user chose.
+#[test]
+fn clang_does_not_replace_chosen_compiler() {
+    let mut test = Test::new();
+    test.shim("clang");
+    test.env.set("CC", "cc");
+    let compiler = test
+        .gcc()
+        .env("PATH", test.td.path())
+        .try_get_compiler()
+        .unwrap();
+    assert_eq!(compiler.path(), std::path::Path::new("cc"));
+}

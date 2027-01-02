@@ -291,11 +291,12 @@
 //!
 //! * Unix platforms require `cc` to be the C compiler. This can be found by
 //!   installing cc/clang on Linux distributions and Xcode on macOS, for example.
+//!   Without a `cc`, `clang` from `PATH` is used.
 //! * Windows platforms targeting MSVC (e.g. your target name ends in `-msvc`)
 //!   need the MSVC build tools and a Windows SDK. See [Windows setup](#windows-msvc-and-clang-cl)
 //!   for installation, compiler selection and troubleshooting.
 //! * Windows platforms targeting MinGW (e.g. your target name ends in `-gnu`)
-//!   require `cc` to be available in `PATH`. We recommend the
+//!   require `gcc`, or else `clang`, to be available in `PATH`. We recommend the
 //!   [MinGW-w64](https://www.mingw-w64.org/) distribution.
 //!   You may also acquire it via
 //!   [MSYS2](https://www.msys2.org/), as explained [here][msys2-help].  Make sure
@@ -5089,6 +5090,7 @@ impl Build {
                 } else {
                     default.into()
                 };
+                let compiler = self.clang_if_missing(compiler, gnu, traditional, clang, target);
 
                 let mut t = Tool::new(
                     compiler,
@@ -5266,6 +5268,35 @@ impl Build {
         }
 
         Ok(tool)
+    }
+
+    /// `compiler`, or the `clang` (or `clang++`) on `PATH` if `compiler` is the
+    /// `cc` (or `c++`) of the host, or its GCC, and isn't on `PATH`.
+    fn clang_if_missing(
+        &self,
+        compiler: PathBuf,
+        gnu: &str,
+        traditional: &str,
+        clang: &str,
+        target: &TargetInfo<'_>,
+    ) -> PathBuf {
+        // Other names are of compilers for a certain target.
+        let is_host_compiler =
+            compiler == Path::new(traditional) || compiler.with_extension("") == Path::new(gnu);
+        if !is_host_compiler || self.which(&compiler, None).is_some() {
+            return compiler;
+        }
+        // Clang may compile for another target by default. On Windows that is
+        // MSVC, so MinGW needs `--target` too, which is one of the default flags.
+        let needs_target_flag =
+            target.os == "windows" || self.get_is_cross_compile().unwrap_or(true);
+        if needs_target_flag
+            && (self.no_default_flags || self.get_env_boolean("CRATE_CC_NO_DEFAULTS"))
+        {
+            return compiler;
+        }
+        // If Clang is missing too, the error names the usual compiler.
+        self.which(Path::new(clang), None).unwrap_or(compiler)
     }
 
     /// Runs `tool` through the wrapper from `RUSTC_WRAPPER`, if
