@@ -5329,6 +5329,10 @@ fn cross_compiling_falls_back_to_clang() {
         ("riscv32imc-unknown-none-elf", "riscv32", false),
         ("riscv64gc-unknown-none-elf", "riscv64", false),
     ] {
+        // On Windows, cc uses the compiler without a prefix for these.
+        if cfg!(windows) && target.contains("-windows-") {
+            continue;
+        }
         for (cpp, name) in [(false, "clang"), (true, "clang++")] {
             let mut build = clang_fallback_build(&test, target);
             build.cpp(cpp);
